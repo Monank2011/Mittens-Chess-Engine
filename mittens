@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Mittens 3.0 UCI launcher.
+# The Lanner runtime writes through buffered stdio with no exposed flush;
+# stdbuf makes stdout line-buffered so GUIs get immediate bestmove/info.
+DIR="$(cd "$(dirname "$0")" && pwd)"
+exec stdbuf -oL "$DIR/uci" "$@"

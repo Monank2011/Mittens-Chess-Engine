@@ -1,0 +1,146 @@
+# mcts.lan - PUCT root bandit augmenting the alpha-beta search (hybrid mode).
+# Part of the Mittens chess engine (LannerLang 4.0.0), Step 3.
+#
+# Design: instead of a full tree, run a PUCT bandit at the ROOT only.
+# Each "playout" is a shallow fixed-depth alpha-beta search. The visit
+# counts then seed the deep search: the most-visited move is stored as the
+# root TT move (searchRoot orders it first) and history entries are boosted
+# by visit count, so the deep iterative-deepening search concentrates on
+# the bandit's shortlist. When the time budget is tiny the bandit result
+# is played directly (short mode).
+import "board.lan"
+import "eval.lan"
+import "search.lan"
+
+static EXPLORATION: u64 = 2400
+static BANDIT_DEPTH: i32 = 3
+
+isqrt(v: u64) u64:
+    if v < 2:
+        return v
+    x: u64 = v
+    y: u64 = (x + 1) / 2
+    while y < x:
+        x = y
+        y = (x + (v / x)) / 2
+    return x
+
+# Run the root bandit for at most budgetNanos / nodeCap nodes of alpha-beta.
+# Returns the most visited root move. Side effects (intended):
+#   - TT root entry holds the bandit best move (deep search orders it first)
+#   - history[piece*64+to] boosted by visit counts for quiet root moves
+mctsRoot(pos: &mut Pos, budgetNanos: u64, nodeCap: u64, ttK: &mut []u64, ttD: &mut []u64, kill: &mut []u32, hist: &mut []i32, moves: &mut []u32, keys: &mut []u64) u32:
+    # Fresh stop state, same as searchRoot: the previous search normally
+    # ends with StopFlag set (deadline reached or "stop" received), and a
+    # leftover StopFlag / expired UseDeadline makes every playout return 0
+    # immediately. The info line would then report meanscore=0 with a
+    # garbage best move, the TT/history seeds would poison the deep search,
+    # and in mctsonly/short mode the garbage move would be played. The
+    # bandit playouts are bounded by budgetNanos/nodeCap/ExternalStop only.
+    StopFlag = false
+    UseDeadline = false
+    rm: [256]u32 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    vis: [256]i32 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    sm: [256]i32 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    # collect legal root moves into rm
+    base: usize = moves.len()
+    genPseudoMoves(pos, moves)
+    mover: usize = pos.side as usize
+    n: i32 = 0
+    i: usize = base
+    end: usize = moves.len()
+    while i < end:
+        m: u32 = moves[i]
+        token: u64 = makeMove(pos, m, keys)
+        if !sqAttacked(pos, pos.kingSq[mover] as usize, pos.side == 0):
+            rm[n as usize] = m
+            n += 1
+        unmakeMove(pos, m, token, keys)
+        i += 1
+    while moves.len() > base:
+        moves.pop()
+    if n == 0:
+        return 0
+    if n == 1:
+        return rm[0]
+
+    nodesAtStart: u64 = Nodes
+    total: i32 = 0
+    running: bool = true
+    while running:
+        # PUCT selection: argmax qs(j) + C*sqrt(total)/(1+vis[j])
+        bestJ: i32 = 0
+        bestU: i64 = -1000000000
+        j: i32 = 0
+        while j < n:
+            qs: i64 = 32768
+            if vis[j] > 0:
+                mean: i64 = (sm[j] as i64) / (vis[j] as i64)
+                qs = 32768 + ((mean * 32768) / 30000)
+            ex: i64 = ((EXPLORATION as i64) * (isqrt(total as u64) as i64)) / ((vis[j] as i64) + 1)
+            u: i64 = qs + ex
+            if u > bestU:
+                bestU = u
+                bestJ = j
+            j += 1
+        # playout: shallow alpha-beta on the chosen root move
+        pm: u32 = rm[bestJ as usize]
+        token2: u64 = makeMove(pos, pm, keys)
+        sc: i32 = -negamax(pos, BANDIT_DEPTH, -INFTY, INFTY, 1, ttK, ttD, kill, hist, moves, keys)
+        unmakeMove(pos, pm, token2, keys)
+        vis[bestJ] += 1
+        sm[bestJ] += sc
+        total += 1
+        # stopping rules: every move is visited once even if the budget is tiny
+        if (total & 15) == 0 && total >= n:
+            if Clock.monotonicNanos() > budgetNanos:
+                running = false
+            if Nodes - nodesAtStart > nodeCap:
+                running = false
+            if ExternalStop.load() == 1:
+                running = false
+        if total >= 100000:
+            running = false
+
+    # best by visits (mean score breaks ties)
+    bestIdx: i32 = 0
+    j2: i32 = 1
+    while j2 < n:
+        better: bool = false
+        if vis[j2] > vis[bestIdx]:
+            better = true
+        elif vis[j2] == vis[bestIdx] && sm[j2] > sm[bestIdx]:
+            better = true
+        if better:
+            bestIdx = j2
+        j2 += 1
+    bm: u32 = rm[bestIdx as usize]
+
+    # seed 1: root TT entry so the deep search orders the bandit move first
+    ttStore(ttK, ttD, pos.hash, ((pos.hash & TT_MASK) as usize), bm, 0 as i32, 1 as i32, B_EXACT, 0 as i32)
+
+    # seed 2: history boosts by visit count for quiet root moves
+    j3: i32 = 0
+    while j3 < n:
+        mj: u32 = rm[j3 as usize]
+        if mCap(mj) == 12 && mPromo(mj) == 0:
+            hIdx: usize = (((mPiece(mj) * 64) + mTo(mj)) as usize)
+            bonus: i32 = vis[j3] * 2000
+            hist[hIdx] += bonus
+            if hist[hIdx] > 600000000:
+                hist[hIdx] = 600000000
+        j3 += 1
+
+    writeRaw("info string mcts playouts=")
+    writeIntRaw(total as i64)
+    writeRaw(" best=")
+    writeMove(bm)
+    writeRaw(" visits=")
+    writeIntRaw(vis[bestIdx] as i64)
+    writeRaw(" meanscore=")
+    if vis[bestIdx] > 0:
+        writeIntRaw(((sm[bestIdx] as i64) / (vis[bestIdx] as i64)) as i64)
+    else:
+        writeIntRaw(0)
+    writeRaw("\n")
+    return bm

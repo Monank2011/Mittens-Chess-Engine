@@ -1,0 +1,143 @@
+# bench.lan - search verification suite + speed benchmark
+# Mittens Step 2. Usage:
+#   ./bench                     - run tactic suite + speed bench
+#   ./bench --fen FEN [--depth N] [--movetime MS]  - ad-hoc search
+import "board.lan"
+import "eval.lan"
+import "search.lan"
+
+initArrays(ttK: &mut []u64, ttD: &mut []u64, kill: &mut []u32, hist: &mut []i32) void:
+    i: usize = 0
+    while i < 262144:
+        ttK.push(0)
+        ttD.push(0)
+        i += 1
+    i2: usize = 0
+    while i2 < 256:
+        kill.push(0)
+        i2 += 1
+    i3: usize = 0
+    while i3 < 768:
+        hist.push(0)
+        i3 += 1
+
+clearArrays(ttK: &mut []u64, ttD: &mut []u64, kill: &mut []u32, hist: &mut []i32) void:
+    i: usize = 0
+    while i < 262144:
+        ttK[i] = 0
+        ttD[i] = 0
+        i += 1
+    i2: usize = 0
+    while i2 < 256:
+        kill[i2] = 0
+        i2 += 1
+    i3: usize = 0
+    while i3 < 768:
+        hist[i3] = 0
+        i3 += 1
+
+# run one tactic: search to depth/timeout, verify the best move
+runTactic(name: string, fen: string, depth: i32, timeMs: u64, eFrom: u32, eTo: u32, ePromo: u32, aFrom: u32, aTo: u32, aPromo: u32, ttK: &mut []u64, ttD: &mut []u64, kill: &mut []u32, hist: &mut []i32) i32:
+    clearArrays(ttK, ttD, kill, hist)
+    pos: Pos = blankPos()
+    setFen(&mut pos, fen)
+    moves: []u32 = []u32.with_capacity(4096)
+    keys: []u64 = []u64.with_capacity(512)
+    best: u32 = searchRoot(&mut pos, depth, timeMs, ttK, ttD, kill, hist, &mut moves, &mut keys)
+    writeRaw(name)
+    writeRaw(": best=")
+    writeMove(best)
+    writeRaw(" score=")
+    writeIntRaw(RootScore as i64)
+    writeRaw(" depth=")
+    writeIntRaw(LastDepth as i64)
+    ok: bool = false
+    if mFrom(best) == eFrom && mTo(best) == eTo && mPromo(best) == ePromo:
+        ok = true
+    if !ok && aFrom != 0:
+        if mFrom(best) == aFrom && mTo(best) == aTo && mPromo(best) == aPromo:
+            ok = true
+    if ok:
+        writeRaw("  OK\n")
+        return 0
+    writeRaw("  FAIL (want ")
+    writeSquare(eFrom)
+    writeSquare(eTo)
+    writeRaw(")\n")
+    return 1
+
+runSpeed(name: string, fen: string, ms: u64, ttK: &mut []u64, ttD: &mut []u64, kill: &mut []u32, hist: &mut []i32) void:
+    clearArrays(ttK, ttD, kill, hist)
+    pos: Pos = blankPos()
+    setFen(&mut pos, fen)
+    moves: []u32 = []u32.with_capacity(8192)
+    keys: []u64 = []u64.with_capacity(1024)
+    searchRoot(&mut pos, 99 as i32, ms, ttK, ttD, kill, hist, &mut moves, &mut keys)
+    writeRaw(name)
+    writeRaw(": depth=")
+    writeIntRaw(LastDepth as i64)
+    writeRaw(" nodes=")
+    writeIntRaw(Nodes as i64)
+    writeRaw(" nps=")
+    nps: u64 = 0
+    if ms > 0:
+        nps = (Nodes * 1000) / ms
+    writeIntRaw(nps as i64)
+    writeRaw("\n")
+
+main() i32:
+    ttK: []u64 = []u64.with_capacity(262144)
+    ttD: []u64 = []u64.with_capacity(262144)
+    kill: []u32 = []u32.with_capacity(256)
+    hist: []i32 = []i32.with_capacity(768)
+    initArrays(&mut ttK, &mut ttD, &mut kill, &mut hist)
+
+    # ad-hoc mode
+    argc: i64 = Args.count() as i64
+    if argc > 1:
+        fen: string = START_FEN
+        depth: i32 = 12
+        movetime: u64 = 2000
+        i: i64 = 1
+        while i < argc:
+            arg: string = Args.at(i as usize)
+            if arg.equals("--fen") && i + 1 < argc:
+                fen = Args.at((i + 1) as usize)
+                i += 2
+            elif arg.equals("--depth") && i + 1 < argc:
+                depth = Args.at((i + 1) as usize).parseU64At(0) as i32
+                i += 2
+            elif arg.equals("--movetime") && i + 1 < argc:
+                movetime = Args.at((i + 1) as usize).parseU64At(0)
+                i += 2
+            else:
+                i += 1
+        pos: Pos = blankPos()
+        setFen(&mut pos, fen)
+        moves: []u32 = []u32.with_capacity(8192)
+        keys: []u64 = []u64.with_capacity(1024)
+        best: u32 = searchRoot(&mut pos, depth, movetime, &mut ttK, &mut ttD, &mut kill, &mut hist, &mut moves, &mut keys)
+        writeRaw("bestmove ")
+        writeMove(best)
+        writeRaw("\n")
+        return 0
+
+    # tactic suite (expected moves verified against python-chess)
+    fails: i32 = 0
+    writeRaw("== tactic suite ==\n")
+    fails += runTactic("backrank-m1", "6k1/5ppp/8/8/8/8/5PPP/4R1K1 w - - 0 1", 6 as i32, 3000 as u64, 4 as u32, 60 as u32, 0 as u32, 0 as u32, 0 as u32, 0 as u32, &mut ttK, &mut ttD, &mut kill, &mut hist)
+    fails += runTactic("krk-m1", "k7/8/1K6/8/8/8/8/7R w - - 0 1", 10 as i32, 3000 as u64, 7 as u32, 63 as u32, 0 as u32, 0 as u32, 0 as u32, 0 as u32, &mut ttK, &mut ttD, &mut kill, &mut hist)
+    fails += runTactic("kq-m1", "k7/8/1K6/8/8/8/8/7Q w - - 0 1", 10 as i32, 3000 as u64, 7 as u32, 63 as u32, 0 as u32, 7 as u32, 49 as u32, 0 as u32, &mut ttK, &mut ttD, &mut kill, &mut hist)
+    fails += runTactic("smother-m1", "6rk/6pp/7N/8/8/8/8/K7 w - - 0 1", 6 as i32, 3000 as u64, 47 as u32, 53 as u32, 0 as u32, 0 as u32, 0 as u32, 0 as u32, &mut ttK, &mut ttD, &mut kill, &mut hist)
+    fails += runTactic("philidor-m2", "6rk/6pp/7N/8/8/1Q6/5PPP/7K w - - 0 1", 8 as i32, 3000 as u64, 47 as u32, 53 as u32, 0 as u32, 17 as u32, 62 as u32, 0 as u32, &mut ttK, &mut ttD, &mut kill, &mut hist)
+    fails += runTactic("tworook-m3", "k7/8/8/8/8/8/1R6/1R4K1 w - - 0 1", 10 as i32, 3000 as u64, 9 as u32, 8 as u32, 0 as u32, 1 as u32, 0 as u32, 0 as u32, &mut ttK, &mut ttD, &mut kill, &mut hist)
+    fails += runTactic("promotion", "8/6P1/8/8/8/8/k1K5/8 w - - 0 1", 8 as i32, 3000 as u64, 54 as u32, 62 as u32, 4 as u32, 0 as u32, 0 as u32, 0 as u32, &mut ttK, &mut ttD, &mut kill, &mut hist)
+    writeRaw("fails=")
+    writeIntRaw(fails as i64)
+    writeRaw("\n")
+
+    writeRaw("== speed bench ==\n")
+    runSpeed("startpos", START_FEN, 3000 as u64, &mut ttK, &mut ttD, &mut kill, &mut hist)
+    runSpeed("kiwipete", "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", 3000 as u64, &mut ttK, &mut ttD, &mut kill, &mut hist)
+    runSpeed("middlegame", "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10", 3000 as u64, &mut ttK, &mut ttD, &mut kill, &mut hist)
+    return fails

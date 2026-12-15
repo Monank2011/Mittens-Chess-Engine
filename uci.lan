@@ -1,0 +1,382 @@
+# uci.lan - UCI interface for Mittens 3.0 (LannerLang 4.0.0), Step 3.
+# Threads: main loop parses commands; each "go" spawns the search worker.
+# The game crosses threads through STATIC ARRAYS/SCALARS ONLY (static
+# strings are not reliable cross-function in the native backend): the start
+# position and the current position are stored as mailbox snapshots, and
+# the worker replays the stored game moves to rebuild the repetition key
+# stack. The worker is interrupted via ExternalStop (search.lan checkTime).
+import "board.lan"
+import "eval.lan"
+import "search.lan"
+import "mcts.lan"
+
+static mut StartMB: [64]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+static mut StartSide: u8 = 0
+static mut StartCast: u8 = 0
+static mut StartEp: u8 = 64
+static mut StartHm: u32 = 0
+static mut CurMB: [64]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+static mut CurSide: u8 = 0
+static mut CurCast: u8 = 0
+static mut CurEp: u8 = 64
+static mut CurHm: u32 = 0
+static mut GameMoves: [512]u32 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+static mut GameLen: u32 = 0
+static mut Active: Atomic[u64] = 0
+static mut GoWtime: u64 = 0
+static mut GoBtime: u64 = 0
+static mut GoWinc: u64 = 0
+static mut GoBinc: u64 = 0
+static mut GoMtg: u64 = 0
+static mut GoDepth: i32 = 0
+static mut GoMovetime: u64 = 0
+static mut GoInfinite: u64 = 0
+static mut GoMode: u64 = 0
+
+# find the first occurrence of kw at/after fromIdx; -1 if absent
+findKw(line: string, kw: string, fromIdx: usize) i64:
+    n: usize = line.len()
+    k: usize = kw.len()
+    i: usize = fromIdx
+    while i + k <= n:
+        match: bool = true
+        t: usize = 0
+        while t < k:
+            if line[i + t] != kw[t]:
+                match = false
+            t += 1
+        if match:
+            return i as i64
+        i += 1
+    return -1
+
+# parse the number following the keyword that ends at kwEnd
+parseNumAt(line: string, kwEnd: i64) u64:
+    i: usize = kwEnd as usize
+    n: usize = line.len()
+    while i < n && line[i] == 32:
+        i += 1
+    if i < n && line[i] >= 48 && line[i] <= 57:
+        return line.parseU64At(i)
+    return 0
+
+storeStart(pos: &Pos) void:
+    for sq in 0..NSQ:
+        StartMB[sq] = pos.mailbox[sq]
+    StartSide = pos.side
+    StartCast = pos.castling
+    StartEp = pos.ep
+    StartHm = pos.halfmove
+
+storeCur(pos: &Pos) void:
+    for sq in 0..NSQ:
+        CurMB[sq] = pos.mailbox[sq]
+    CurSide = pos.side
+    CurCast = pos.castling
+    CurEp = pos.ep
+    CurHm = pos.halfmove
+
+# rebuild bitboards, king squares and hash from the mailbox
+deriveFromMailbox(pos: &mut Pos) void:
+    for p in 0..NPIECE:
+        pos.pieces[p] = 0
+    pos.occ[0] = 0
+    pos.occ[1] = 0
+    pos.all = 0
+    pos.kingSq[0] = 64
+    pos.kingSq[1] = 64
+    for sq in 0..NSQ:
+        pc: u8 = pos.mailbox[sq]
+        if pc != EMPTY:
+            b: u64 = (1 as u64) << (sq as u64)
+            pos.pieces[pc as usize] |= b
+            pos.occ[((pc / 6) as usize)] |= b
+            pos.all |= b
+            if pc == 5:
+                pos.kingSq[0] = sq as u8
+            elif pc == 11:
+                pos.kingSq[1] = sq as u8
+    computeHash(pos)
+
+# apply "position startpos [moves ...]" / "position fen ... [moves ...]"
+applyPosition(line: string) void:
+    pos: Pos = blankPos()
+    if line.startsWith("position startpos"):
+        setFen(&mut pos, START_FEN)
+    elif line.startsWith("position fen"):
+        fs: usize = 13
+        while fs < line.len() && line[fs] == 32:
+            fs += 1
+        setFenAt(&mut pos, line, fs)
+    else:
+        return
+    storeStart(&pos)
+    GameLen = 0
+    mi: i64 = findKw(line, "moves", 9)
+    if mi < 0:
+        storeCur(&pos)
+        return
+    i: usize = (mi + 5) as usize
+    n: usize = line.len()
+    movesArr: []u32 = []u32.with_capacity(1024)
+    keysArr: []u64 = []u64.with_capacity(2048)
+    while i < n && GameLen < 512:
+        while i < n && line[i] == 32:
+            i += 1
+        if i >= n:
+            break
+        a: usize = i
+        while i < n && line[i] != 32:
+            i += 1
+        b: usize = i
+        if b - a < 4:
+            continue
+        frm: u32 = ((line[a] - 97) as u32) + (((line[a + 1] - 49) as u32) * 8)
+        to: u32 = ((line[a + 2] - 97) as u32) + (((line[a + 3] - 49) as u32) * 8)
+        promo: u32 = 0
+        if b - a >= 5:
+            c: u8 = line[a + 4]
+            if c == 113:
+                promo = 4
+            elif c == 114:
+                promo = 3
+            elif c == 98:
+                promo = 2
+            elif c == 110:
+                promo = 1
+        base: usize = movesArr.len()
+        genPseudoMoves(&mut pos, &mut movesArr)
+        mover: usize = pos.side as usize
+        k: usize = base
+        end: usize = movesArr.len()
+        while k < end:
+            m: u32 = movesArr[k]
+            if mFrom(m) == frm && mTo(m) == to && mPromo(m) == promo:
+                token: u64 = makeMove(&mut pos, m, &mut keysArr)
+                if !sqAttacked(&mut pos, pos.kingSq[mover] as usize, pos.side == 0):
+                    GameMoves[GameLen as usize] = m
+                    GameLen += 1
+                    k = end
+                    break
+                unmakeMove(&mut pos, m, token, &mut keysArr)
+            k += 1
+        while movesArr.len() > base:
+            movesArr.pop()
+    storeCur(&pos)
+
+# fallback for searches stopped before depth 1 completed: any legal move
+firstLegalMove(pos: &mut Pos, moves: &mut []u32, keys: &mut []u64) u32:
+    base: usize = moves.len()
+    genPseudoMoves(pos, moves)
+    mover: usize = pos.side as usize
+    i: usize = base
+    end: usize = moves.len()
+    res: u32 = 0
+    while i < end:
+        m: u32 = moves[i]
+        token: u64 = makeMove(pos, m, keys)
+        if !sqAttacked(pos, pos.kingSq[mover] as usize, pos.side == 0):
+            res = m
+        unmakeMove(pos, m, token, keys)
+        if res != 0:
+            break
+        i += 1
+    while moves.len() > base:
+        moves.pop()
+    return res
+
+parseGo(line: string) void:
+    GoWtime = 0
+    GoBtime = 0
+    GoWinc = 0
+    GoBinc = 0
+    GoMtg = 0
+    GoDepth = 0
+    GoMovetime = 0
+    GoInfinite = 0
+    GoMode = 0
+    idx: i64 = findKw(line, "wtime", 3)
+    if idx >= 0:
+        GoWtime = parseNumAt(line, idx + 5)
+    idx = findKw(line, "btime", 3)
+    if idx >= 0:
+        GoBtime = parseNumAt(line, idx + 5)
+    idx = findKw(line, "winc", 3)
+    if idx >= 0:
+        GoWinc = parseNumAt(line, idx + 4)
+    idx = findKw(line, "binc", 3)
+    if idx >= 0:
+        GoBinc = parseNumAt(line, idx + 4)
+    idx = findKw(line, "movestogo", 3)
+    if idx >= 0:
+        GoMtg = parseNumAt(line, idx + 9)
+    idx = findKw(line, "movetime", 3)
+    if idx >= 0:
+        GoMovetime = parseNumAt(line, idx + 8)
+    idx = findKw(line, "depth", 3)
+    if idx >= 0:
+        GoDepth = parseNumAt(line, idx + 5) as i32
+    idx = findKw(line, "infinite", 3)
+    if idx >= 0:
+        GoInfinite = 1
+    idx = findKw(line, "pure", 3)
+    if idx >= 0:
+        GoMode = 1
+    idx = findKw(line, "mctsonly", 3)
+    if idx >= 0:
+        GoMode = 2
+
+goWorker() void:
+    pos: Pos = blankPos()
+    for sq in 0..NSQ:
+        pos.mailbox[sq] = StartMB[sq]
+    pos.side = StartSide
+    pos.castling = StartCast
+    pos.ep = StartEp
+    pos.halfmove = StartHm
+    deriveFromMailbox(&mut pos)
+    moves: []u32 = []u32.with_capacity(8192)
+    keys: []u64 = []u64.with_capacity(2048)
+    i: u32 = 0
+    while i < GameLen:
+        makeMove(&mut pos, GameMoves[i as usize], &mut keys)
+        i += 1
+    ttK: []u64 = []u64.with_capacity(262144)
+    ttD: []u64 = []u64.with_capacity(262144)
+    k: usize = 0
+    while k < 262144:
+        ttK.push(0)
+        ttD.push(0)
+        k += 1
+    kill: []u32 = []u32.with_capacity(256)
+    h: usize = 0
+    while h < 256:
+        kill.push(0)
+        h += 1
+    hist: []i32 = []i32.with_capacity(768)
+    g: usize = 0
+    while g < 768:
+        hist.push(0)
+        g += 1
+
+    timeMs: u64 = 0
+    depth: i32 = 64
+    if GoMovetime > 0:
+        timeMs = GoMovetime
+    elif GoDepth > 0:
+        timeMs = 0
+        depth = GoDepth
+    elif GoInfinite == 1:
+        timeMs = 0
+    else:
+        myTime: u64 = GoBtime
+        myInc: u64 = GoBinc
+        if pos.side == 0:
+            myTime = GoWtime
+            myInc = GoWinc
+        if myTime == 0:
+            myTime = 100
+        mtg: u64 = GoMtg
+        if mtg == 0 || mtg > 40:
+            mtg = 28
+        budget: u64 = (myTime / (mtg + 2)) + ((myInc * 3) / 4)
+        third: u64 = myTime / 3
+        if budget > third:
+            budget = third
+        if budget < 15:
+            budget = 15
+        if budget > myTime:
+            budget = myTime
+        timeMs = budget
+
+    best: u32 = 0
+    if GoMode == 2:
+        dl: u64 = Clock.deadlineAfterNanos(timeMs * 1000000)
+        best = mctsRoot(&mut pos, dl, 4000000 as u64, &mut ttK, &mut ttD, &mut kill, &mut hist, &mut moves, &mut keys)
+    elif GoMode == 1:
+        best = searchRoot(&mut pos, depth, timeMs, &mut ttK, &mut ttD, &mut kill, &mut hist, &mut moves, &mut keys)
+    else:
+        shortMode: bool = timeMs > 0 && timeMs < 120
+        if shortMode:
+            dl2: u64 = Clock.deadlineAfterNanos(timeMs * 1000000)
+            best = mctsRoot(&mut pos, dl2, 2000000 as u64, &mut ttK, &mut ttD, &mut kill, &mut hist, &mut moves, &mut keys)
+        else:
+            banditMs: u64 = timeMs / 8
+            if timeMs == 0:
+                banditMs = 40
+            if banditMs < 10:
+                banditMs = 10
+            if banditMs > 250:
+                banditMs = 250
+            dl3: u64 = Clock.deadlineAfterNanos(banditMs * 1000000)
+            # the bandit move is the floor: if "stop" arrives during the
+            # bandit phase (or the deep search is aborted before depth 1),
+            # bestmove falls back to the move the mcts info line just
+            # advertised instead of an arbitrary first legal move.
+            best = mctsRoot(&mut pos, dl3, 2000000 as u64, &mut ttK, &mut ttD, &mut kill, &mut hist, &mut moves, &mut keys)
+            if ExternalStop.load() == 0:
+                # remaining time for the deep phase. timeMs == 0 means an
+                # untimed go ("infinite"/"depth"): timeMs - banditMs would
+                # wrap around to ~2^64 and put the deadline in the past,
+                # so the search self-terminated after ~2048 nodes instead
+                # of running until its depth or "stop".
+                remaining: u64 = 0
+                if timeMs > banditMs:
+                    remaining = timeMs - banditMs
+                best = searchRoot(&mut pos, depth, remaining, &mut ttK, &mut ttD, &mut kill, &mut hist, &mut moves, &mut keys)
+    if best == 0:
+        best = firstLegalMove(&mut pos, &mut moves, &mut keys)
+    # Release the main loop before the final write: a command arriving in
+    # the window between the bestmove write and Active.store(0) was read and
+    # dropped by the main loop's wait spin, so a GUI firing its next command
+    # right after bestmove could lose it. Storing first is safe here: the
+    # main loop still worker.join()s before it reads the next command, so
+    # bestmove is always fully written first.
+    Active.store(0)
+    if best != 0:
+        writeRaw("bestmove ")
+        writeMove(best)
+        writeRaw("\n")
+    else:
+        writeRaw("bestmove 0000\n")
+
+main() i32:
+    running: bool = true
+    # UCI: the engine stays silent until the GUI sends "uci"; the handshake
+    # is written only by the loop's "uci" handler below (it was previously
+    # duplicated here at startup, producing a double id/uciok handshake).
+    while running:
+        line: string = Stdin.readLine()
+        if line.equals("quit"):
+            running = false
+        elif line.equals("uci"):
+            writeRaw("id name Mittens 3.0\n")
+            writeRaw("id author Mittens Crew\n")
+            writeRaw("uciok\n")
+        elif line.equals("isready"):
+            writeRaw("readyok\n")
+        elif line.equals("ucinewgame"):
+            GameLen = 0
+        elif line.equals("stop"):
+            ExternalStop.store(1)
+        elif line.startsWith("position"):
+            applyPosition(line)
+        elif line.startsWith("go"):
+            parseGo(line)
+            ExternalStop.store(0)
+            Active.store(1)
+            worker: Thread = Thread.spawn(goWorker)
+            while Active.load() != 0:
+                if Stdin.hasInput():
+                    cmd: string = Stdin.readLine()
+                    if cmd.equals("stop"):
+                        ExternalStop.store(1)
+                    elif cmd.equals("quit"):
+                        ExternalStop.store(1)
+                        running = false
+                    elif cmd.equals("isready"):
+                        writeRaw("readyok\n")
+                else:
+                    Thread.yield()
+            worker.join()
+    return 0

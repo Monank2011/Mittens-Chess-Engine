@@ -1,0 +1,705 @@
+# board.lan - core board representation, FEN, move generation, make/unmake
+# Part of the Mittens chess engine (LannerLang 4.0.0).
+#
+# Piece codes: 0..5 = wP,wN,wB,wR,wQ,wK ; 6..11 = bP,bN,bB,bR,bQ,bK ; 12 = empty.
+# Squares 0..63, a1 = 0, h8 = 63 (rank*8 + file).
+# Move encoding (u32): from 0..5 | to 6..11 | piece 12..15 | captured 16..19 |
+#   promo type 20..22 (1=N 2=B 3=R 4=Q) | ep 23 | castle 24 | double 25.
+import "tables.lan"
+
+static EMPTY: u8 = 12
+static CAP_NONE: u32 = 786432
+static NSQ: usize = 64
+static NPIECE: usize = 12
+static NDIR: usize = 8
+
+static F_EP: u32 = 8388608
+static F_CASTLE: u32 = 16777216
+static F_DOUBLE: u32 = 33554432
+
+# rank/file masks live in tables.lan MASKS: 0=MASKS[0] 1=MASKS[1] 2=MASKS[2] 3=MASKS[3] 4=MASKS[4] 5=NOT_RANK_1
+
+# castling right bits
+static CR_WK: u8 = 1
+static CR_WQ: u8 = 2
+static CR_BK: u8 = 4
+static CR_BQ: u8 = 8
+
+static START_FEN: string = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+
+Pos[pieces: [12]u64, mailbox: [64]u8, side: u8, castling: u8, ep: u8, halfmove: u32, kingSq: [2]u8, occ: [2]u64, all: u64, hash: u64]
+
+blankPos() Pos:
+    return Pos[pieces: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], mailbox: [12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12], side: 0, castling: 0, ep: 64, halfmove: 0, kingSq: [64, 64], occ: [0, 0], all: 0, hash: 0]
+
+# ---- move encode/decode ----
+
+mFrom(m: u32) u32:
+    return m & 63
+
+mTo(m: u32) u32:
+    return (m >> 6) & 63
+
+mPiece(m: u32) u32:
+    return (m >> 12) & 15
+
+mCap(m: u32) u32:
+    return (m >> 16) & 15
+
+mPromo(m: u32) u32:
+    return (m >> 20) & 7
+
+mIsEp(m: u32) bool:
+    return (m & F_EP) != 0
+
+mIsCastle(m: u32) bool:
+    return (m & F_CASTLE) != 0
+
+mIsDouble(m: u32) bool:
+    return (m & F_DOUBLE) != 0
+
+# ---- zobrist helpers (index math) ----
+
+zPiece(pc: u32, sq: u32) u64:
+    return Z_PIECE[((pc as usize) * 64) + (sq as usize)]
+
+# ---- attacks ----
+
+# is `sq` attacked by the side `byWhite`?
+sqAttacked(pos: &Pos, sq: usize, byWhite: bool) bool:
+    if byWhite:
+        if (KNIGHT[sq] & pos.pieces[1]) != 0:
+            return true
+        if (KING[sq] & pos.pieces[5]) != 0:
+            return true
+        if (BP_ATT[sq] & pos.pieces[0]) != 0:
+            return true
+    else:
+        if (KNIGHT[sq] & pos.pieces[7]) != 0:
+            return true
+        if (KING[sq] & pos.pieces[11]) != 0:
+            return true
+        if (WP_ATT[sq] & pos.pieces[6]) != 0:
+            return true
+    d: usize = 0
+    while d < 8:
+        ray: u64 = RAYS[(d * 64) + sq]
+        blockers: u64 = ray & pos.all
+        if blockers != 0:
+            nearest: usize = 0
+            if d == 0 || d == 2 || d == 4 || d == 5:
+                nearest = Cpu.ctz(blockers) as usize
+            else:
+                nearest = 63 - (Cpu.clz(blockers) as usize)
+            pc: u8 = pos.mailbox[nearest]
+            if byWhite:
+                if d >= 4:
+                    if pc == 2 || pc == 4:
+                        return true
+                else:
+                    if pc == 3 || pc == 4:
+                        return true
+            else:
+                if d >= 4:
+                    if pc == 8 || pc == 10:
+                        return true
+                else:
+                    if pc == 9 || pc == 10:
+                        return true
+        d += 1
+    return false
+
+# ray attacks from `sq` along direction index `d` (see tables.lan RAYS comment)
+rayAttack(pos: &Pos, sq: usize, d: usize) u64:
+    ray: u64 = RAYS[(d * 64) + sq]
+    blockers: u64 = ray & pos.all
+    if blockers == 0:
+        return ray
+    nearest: usize = 0
+    if d == 0 || d == 2 || d == 4 || d == 5:
+        nearest = Cpu.ctz(blockers) as usize
+    else:
+        nearest = 63 - (Cpu.clz(blockers) as usize)
+    return ray ^ RAYS[(d * 64) + nearest]
+
+inCheck(pos: &Pos) bool:
+    side: usize = pos.side as usize
+    ksq: usize = pos.kingSq[side] as usize
+    return sqAttacked(pos, ksq, pos.side == 1)
+
+# ---- FEN ----
+
+setFenAt(pos: &mut Pos, fen: string, start: usize) void:
+    for i in 0..NSQ:
+        pos.mailbox[i] = EMPTY
+    for p in 0..NPIECE:
+        pos.pieces[p] = 0
+    pos.occ[0] = 0
+    pos.occ[1] = 0
+    pos.all = 0
+    pos.ep = 64
+    pos.castling = 0
+    pos.halfmove = 0
+
+    i: usize = start
+    rank: usize = 7
+    file: usize = 0
+    while i < fen.len() && fen[i] != 32:
+        c: u8 = fen[i]
+        if c == 47:
+            rank -= 1
+            file = 0
+        elif c >= 49 && c <= 56:
+            file += (c - 48) as usize
+        else:
+            pc: u32 = 12
+            if c == 80:
+                pc = 0
+            elif c == 78:
+                pc = 1
+            elif c == 66:
+                pc = 2
+            elif c == 82:
+                pc = 3
+            elif c == 81:
+                pc = 4
+            elif c == 75:
+                pc = 5
+            elif c == 112:
+                pc = 6
+            elif c == 110:
+                pc = 7
+            elif c == 98:
+                pc = 8
+            elif c == 114:
+                pc = 9
+            elif c == 113:
+                pc = 10
+            elif c == 107:
+                pc = 11
+            if pc != 12:
+                sq: usize = (rank * 8) + file
+                pos.mailbox[sq] = pc as u8
+                one: u64 = 1
+                pos.pieces[pc as usize] |= one << (sq as u64)
+                if pc < 6:
+                    pos.occ[0] |= one << (sq as u64)
+                else:
+                    pos.occ[1] |= one << (sq as u64)
+                if pc == 5:
+                    pos.kingSq[0] = sq as u8
+                if pc == 11:
+                    pos.kingSq[1] = sq as u8
+                file += 1
+        i += 1
+    pos.all = pos.occ[0] | pos.occ[1]
+
+    # side to move
+    while i < fen.len() && fen[i] == 32:
+        i += 1
+    if i < fen.len():
+        if fen[i] == 98:
+            pos.side = 1
+        else:
+            pos.side = 0
+        i += 1
+
+    # castling rights
+    while i < fen.len() && fen[i] == 32:
+        i += 1
+    while i < fen.len() && fen[i] != 32:
+        c2: u8 = fen[i]
+        if c2 == 75:
+            pos.castling |= CR_WK
+        elif c2 == 81:
+            pos.castling |= CR_WQ
+        elif c2 == 107:
+            pos.castling |= CR_BK
+        elif c2 == 113:
+            pos.castling |= CR_BQ
+        i += 1
+
+    # en passant square
+    while i < fen.len() && fen[i] == 32:
+        i += 1
+    if i < fen.len() && fen[i] != 45:
+        fch: u8 = fen[i]
+        if fch >= 97 && fch <= 104:
+            i += 1
+            if i < fen.len() && fen[i] >= 49 && fen[i] <= 56:
+                pos.ep = (((fen[i] - 49) as u8) * 8) + (fch - 97)
+                i += 1
+
+    # halfmove clock (optional)
+    while i < fen.len() && fen[i] == 32:
+        i += 1
+    hm: u32 = 0
+    while i < fen.len() && fen[i] >= 48 && fen[i] <= 57:
+        hm = (hm * 10) + (fen[i] - 48) as u32
+        i += 1
+    pos.halfmove = hm
+
+    computeHash(pos)
+
+setFen(pos: &mut Pos, fen: string) void:
+    setFenAt(pos, fen, 0 as usize)
+
+computeHashOf(pos: &Pos) u64:
+    h: u64 = 0
+    for sq in 0..NSQ:
+        pc: u8 = pos.mailbox[sq]
+        if pc != EMPTY:
+            h ^= Z_PIECE[((pc as usize) * 64) + sq]
+    if pos.side == 1:
+        h ^= Z_SIDE
+    h ^= Z_CASTLE[pos.castling as usize]
+    if pos.ep != 64:
+        h ^= Z_EP[((pos.ep % 8) as usize)]
+    return h
+
+computeHash(pos: &mut Pos) void:
+    h: u64 = 0
+    for sq in 0..NSQ:
+        pc: u8 = pos.mailbox[sq]
+        if pc != EMPTY:
+            h ^= Z_PIECE[((pc as usize) * 64) + sq]
+    if pos.side == 1:
+        h ^= Z_SIDE
+    h ^= Z_CASTLE[pos.castling as usize]
+    if pos.ep != 64:
+        h ^= Z_EP[((pos.ep % 8) as usize)]
+    pos.hash = h
+
+# ---- move generation (pseudo-legal; castling generated fully legal) ----
+
+genPseudoMoves(pos: &Pos, moves: &mut []u32) void:
+    white: bool = pos.side == 0
+    own: u64 = pos.occ[pos.side as usize]
+    opp: u64 = pos.occ[(1 as usize) - (pos.side as usize)]
+    one: u64 = 1
+
+    if white:
+        genWPushes(pos, moves, own, opp)
+    else:
+        genBPushes(pos, moves, own, opp)
+
+    # knights
+    n: u32 = 1
+    if !white:
+        n = 7
+    bb: u64 = pos.pieces[n as usize]
+    while bb != 0:
+        from: u32 = Cpu.ctz(bb) as u32
+        bb = bb & (bb - one)
+        dests: u64 = KNIGHT[from as usize] & ~own
+        while dests != 0:
+            to: u32 = Cpu.ctz(dests) as u32
+            dests = dests & (dests - one)
+            cap: u32 = pos.mailbox[to as usize] as u32
+            if cap == 12:
+                moves.push(from | (to << 6) | (n << 12) | CAP_NONE)
+            else:
+                moves.push(from | (to << 6) | (n << 12) | (cap << 16))
+
+    # slider piece codes depend on the side to move
+    base: u32 = 0
+    if !white:
+        base = 6
+    # bishops (diagonals: dirs 4..7)
+    genSliders(pos, moves, own, opp, base + 2, 4 as usize, 8 as usize)
+    # rooks (orthogonals: dirs 0..3)
+    genSliders(pos, moves, own, opp, base + 3, 0 as usize, 4 as usize)
+    # queens (all directions)
+    genSliders(pos, moves, own, opp, base + 4, 0 as usize, 8 as usize)
+
+    genKing(pos, moves, own, opp)
+
+genWPushes(pos: &Pos, moves: &mut []u32, own: u64, opp: u64) void:
+    one: u64 = 1
+    pawns: u64 = pos.pieces[0]
+    empty: u64 = ~pos.all
+
+    onePush: u64 = (pawns << 8) & empty
+    quiet: u64 = onePush & ~MASKS[0]
+    dbl: u64 = ((onePush & MASKS[1]) << 8) & empty
+    promo: u64 = onePush & MASKS[0]
+
+    while quiet != 0:
+        to: u32 = Cpu.ctz(quiet) as u32
+        quiet = quiet & (quiet - one)
+        moves.push((to - 8) | (to << 6) | CAP_NONE)
+    while dbl != 0:
+        to: u32 = Cpu.ctz(dbl) as u32
+        dbl = dbl & (dbl - one)
+        moves.push((to - 16) | (to << 6) | CAP_NONE | F_DOUBLE)
+    while promo != 0:
+        to: u32 = Cpu.ctz(promo) as u32
+        promo = promo & (promo - one)
+        pushPromos(moves, to - 8, to, 12 as u32, 0 as u32)
+
+    capL: u64 = ((pawns & MASKS[3]) << 7) & opp & ~MASKS[0]
+    capR: u64 = ((pawns & MASKS[4]) << 9) & opp & ~MASKS[0]
+    promoL: u64 = (((pawns & MASKS[3]) << 7) & opp) & MASKS[0]
+    promoR: u64 = (((pawns & MASKS[4]) << 9) & opp) & MASKS[0]
+
+    while capL != 0:
+        to: u32 = Cpu.ctz(capL) as u32
+        capL = capL & (capL - one)
+        moves.push((to - 7) | (to << 6) | (0 << 12) | ((pos.mailbox[to as usize] as u32) << 16))
+    while capR != 0:
+        to: u32 = Cpu.ctz(capR) as u32
+        capR = capR & (capR - one)
+        moves.push((to - 9) | (to << 6) | (0 << 12) | ((pos.mailbox[to as usize] as u32) << 16))
+    while promoL != 0:
+        to: u32 = Cpu.ctz(promoL) as u32
+        promoL = promoL & (promoL - one)
+        pushPromos(moves, to - 7, to, pos.mailbox[to as usize] as u32, 0 as u32)
+    while promoR != 0:
+        to: u32 = Cpu.ctz(promoR) as u32
+        promoR = promoR & (promoR - one)
+        pushPromos(moves, to - 9, to, pos.mailbox[to as usize] as u32, 0 as u32)
+
+    if pos.ep != 64:
+        attackers: u64 = BP_ATT[pos.ep as usize] & pawns
+        while attackers != 0:
+            from: u32 = Cpu.ctz(attackers) as u32
+            attackers = attackers & (attackers - one)
+            moves.push(from | ((pos.ep as u32) << 6) | (0 << 12) | (6 << 16) | F_EP)
+
+genBPushes(pos: &Pos, moves: &mut []u32, own: u64, opp: u64) void:
+    one: u64 = 1
+    pawns: u64 = pos.pieces[6]
+    empty: u64 = ~pos.all
+
+    onePush: u64 = (pawns >> 8) & empty
+    quiet: u64 = onePush & MASKS[5]
+    dbl: u64 = ((onePush & MASKS[2]) >> 8) & empty
+    promo: u64 = onePush & 255
+
+    while quiet != 0:
+        to: u32 = Cpu.ctz(quiet) as u32
+        quiet = quiet & (quiet - one)
+        moves.push((to + 8) | (to << 6) | (6 << 12) | CAP_NONE)
+    while dbl != 0:
+        to: u32 = Cpu.ctz(dbl) as u32
+        dbl = dbl & (dbl - one)
+        moves.push((to + 16) | (to << 6) | (6 << 12) | CAP_NONE | F_DOUBLE)
+    while promo != 0:
+        to: u32 = Cpu.ctz(promo) as u32
+        promo = promo & (promo - one)
+        pushPromos(moves, to + 8, to, 12 as u32, 6 as u32)
+
+    capL: u64 = ((pawns & MASKS[3]) >> 9) & opp & MASKS[5]
+    capR: u64 = ((pawns & MASKS[4]) >> 7) & opp & MASKS[5]
+    promoL: u64 = (((pawns & MASKS[3]) >> 9) & opp) & 255
+    promoR: u64 = (((pawns & MASKS[4]) >> 7) & opp) & 255
+
+    while capL != 0:
+        to: u32 = Cpu.ctz(capL) as u32
+        capL = capL & (capL - one)
+        moves.push((to + 9) | (to << 6) | (6 << 12) | ((pos.mailbox[to as usize] as u32) << 16))
+    while capR != 0:
+        to: u32 = Cpu.ctz(capR) as u32
+        capR = capR & (capR - one)
+        moves.push((to + 7) | (to << 6) | (6 << 12) | ((pos.mailbox[to as usize] as u32) << 16))
+    while promoL != 0:
+        to: u32 = Cpu.ctz(promoL) as u32
+        promoL = promoL & (promoL - one)
+        pushPromos(moves, to + 9, to, pos.mailbox[to as usize] as u32, 6 as u32)
+    while promoR != 0:
+        to: u32 = Cpu.ctz(promoR) as u32
+        promoR = promoR & (promoR - one)
+        pushPromos(moves, to + 7, to, pos.mailbox[to as usize] as u32, 6 as u32)
+
+    if pos.ep != 64:
+        attackers: u64 = WP_ATT[pos.ep as usize] & pawns
+        while attackers != 0:
+            from: u32 = Cpu.ctz(attackers) as u32
+            attackers = attackers & (attackers - one)
+            moves.push(from | ((pos.ep as u32) << 6) | (6 << 12) | (0 << 16) | F_EP)
+
+pushPromos(moves: &mut []u32, from: u32, to: u32, cap: u32, pc: u32) void:
+    moves.push(from | (to << 6) | (pc << 12) | (cap << 16) | (1 << 20))
+    moves.push(from | (to << 6) | (pc << 12) | (cap << 16) | (2 << 20))
+    moves.push(from | (to << 6) | (pc << 12) | (cap << 16) | (3 << 20))
+    moves.push(from | (to << 6) | (pc << 12) | (cap << 16) | (4 << 20))
+
+genSliders(pos: &Pos, moves: &mut []u32, own: u64, opp: u64, pc: u32, dStart: usize, dEnd: usize) void:
+    one: u64 = 1
+    bb: u64 = pos.pieces[pc as usize]
+    while bb != 0:
+        from: u32 = Cpu.ctz(bb) as u32
+        bb = bb & (bb - one)
+        att: u64 = 0
+        d: usize = dStart
+        while d < dEnd:
+            att |= rayAttack(pos, from as usize, d)
+            d += 1
+        dests: u64 = att & ~own
+        while dests != 0:
+            to: u32 = Cpu.ctz(dests) as u32
+            dests = dests & (dests - one)
+            cap: u32 = pos.mailbox[to as usize] as u32
+            if cap == 12:
+                moves.push(from | (to << 6) | (pc << 12) | CAP_NONE)
+            else:
+                moves.push(from | (to << 6) | (pc << 12) | (cap << 16))
+
+genKing(pos: &Pos, moves: &mut []u32, own: u64, opp: u64) void:
+    one: u64 = 1
+    ksq: u32 = pos.kingSq[pos.side as usize] as u32
+    dests: u64 = KING[ksq as usize] & ~own
+    while dests != 0:
+        to: u32 = Cpu.ctz(dests) as u32
+        dests = dests & (dests - one)
+        cap: u32 = pos.mailbox[to as usize] as u32
+        if cap == 12:
+            moves.push(ksq | (to << 6) | (((pos.side as u32) * 6 + 5) << 12) | CAP_NONE)
+        else:
+            moves.push(ksq | (to << 6) | (((pos.side as u32) * 6 + 5) << 12) | (cap << 16))
+
+    if pos.side == 0:
+        # white castling: e1 = 4
+        if (pos.castling & CR_WK) != 0 && !sqAttacked(pos, 4, false):
+            if (pos.all & 96) == 0 && !sqAttacked(pos, 5, false) && !sqAttacked(pos, 6, false):
+                moves.push(4 | (6 << 6) | (5 << 12) | CAP_NONE | F_CASTLE)
+        if (pos.castling & CR_WQ) != 0 && !sqAttacked(pos, 4, false):
+            if (pos.all & 14) == 0 && !sqAttacked(pos, 3, false) && !sqAttacked(pos, 2, false):
+                moves.push(4 | (2 << 6) | (5 << 12) | CAP_NONE | F_CASTLE)
+    else:
+        # black castling: e8 = 60
+        if (pos.castling & CR_BK) != 0 && !sqAttacked(pos, 60, true):
+            if (pos.all & 6917529027641081856) == 0 && !sqAttacked(pos, 61, true) && !sqAttacked(pos, 62, true):
+                moves.push(60 | (62 << 6) | (11 << 12) | CAP_NONE | F_CASTLE)
+        if (pos.castling & CR_BQ) != 0 && !sqAttacked(pos, 60, true):
+            if (pos.all & 1008806316530991104) == 0 && !sqAttacked(pos, 59, true) && !sqAttacked(pos, 58, true):
+                moves.push(60 | (58 << 6) | (11 << 12) | CAP_NONE | F_CASTLE)
+
+# ---- make / unmake ----
+
+castleMaskFor(sq: u32) u8:
+    if sq == 0:
+        return 13
+    if sq == 4:
+        return 12
+    if sq == 7:
+        return 14
+    if sq == 56:
+        return 7
+    if sq == 60:
+        return 3
+    if sq == 63:
+        return 11
+    return 15
+
+makeMove(pos: &mut Pos, m: u32, keys: &mut []u64) u64:
+    keys.push(pos.hash)
+    token: u64 = (pos.castling as u64) | ((pos.ep as u64) << 4) | ((pos.halfmove as u64) << 11)
+
+    from: u32 = mFrom(m)
+    to: u32 = mTo(m)
+    pc: u32 = mPiece(m)
+    cap: u32 = mCap(m)
+    promo: u32 = mPromo(m)
+    whiteMove: bool = pos.side == 0
+
+    h: u64 = pos.hash
+    h ^= Z_SIDE
+
+    if cap != 12 && !mIsEp(m):
+        h ^= zPiece(cap, to)
+        pos.pieces[cap as usize] &= ~(1 as u64 << (to as u64))
+        pos.occ[(1 as usize) - (pos.side as usize)] &= ~(1 as u64 << (to as u64))
+        pos.mailbox[to as usize] = EMPTY
+
+    landed: u32 = pc
+    if promo != 0:
+        if whiteMove:
+            landed = promo
+        else:
+            landed = promo + 6
+
+    h ^= zPiece(pc, from)
+    h ^= zPiece(landed, to)
+    moveBit: u64 = (1 as u64 << (from as u64)) | (1 as u64 << (to as u64))
+    pos.pieces[pc as usize] &= ~(1 as u64 << (from as u64))
+    pos.pieces[landed as usize] |= 1 as u64 << (to as u64)
+    pos.occ[pos.side as usize] ^= moveBit
+    pos.mailbox[from as usize] = EMPTY
+    pos.mailbox[to as usize] = landed as u8
+
+    if mIsEp(m):
+        victimSq: u32 = to + 8
+        if whiteMove:
+            victimSq = to - 8
+        h ^= zPiece(cap, victimSq)
+        pos.pieces[cap as usize] &= ~(1 as u64 << (victimSq as u64))
+        pos.occ[(1 as usize) - (pos.side as usize)] &= ~(1 as u64 << (victimSq as u64))
+        pos.mailbox[victimSq as usize] = EMPTY
+
+    if mIsCastle(m):
+        if to == 6:
+            h ^= (zPiece(3, 7) ^ zPiece(3, 5))
+            pos.pieces[3] &= ~(1 as u64 << 7)
+            pos.pieces[3] |= 1 as u64 << 5
+            pos.occ[0] ^= (1 as u64 << 7) | (1 as u64 << 5)
+            pos.mailbox[7] = EMPTY
+            pos.mailbox[5] = 3
+        elif to == 2:
+            h ^= (zPiece(3, 0) ^ zPiece(3, 3))
+            pos.pieces[3] &= ~(1 as u64 << 0)
+            pos.pieces[3] |= 1 as u64 << 3
+            pos.occ[0] ^= (1 as u64 << 0) | (1 as u64 << 3)
+            pos.mailbox[0] = EMPTY
+            pos.mailbox[3] = 3
+        elif to == 62:
+            h ^= (zPiece(9, 63) ^ zPiece(9, 61))
+            pos.pieces[9] &= ~(1 as u64 << 63)
+            pos.pieces[9] |= 1 as u64 << 61
+            pos.occ[1] ^= (1 as u64 << 63) | (1 as u64 << 61)
+            pos.mailbox[63] = EMPTY
+            pos.mailbox[61] = 9
+        else:
+            h ^= (zPiece(9, 56) ^ zPiece(9, 59))
+            pos.pieces[9] &= ~(1 as u64 << 56)
+            pos.pieces[9] |= 1 as u64 << 59
+            pos.occ[1] ^= (1 as u64 << 56) | (1 as u64 << 59)
+            pos.mailbox[56] = EMPTY
+            pos.mailbox[59] = 9
+
+    if pos.ep != 64:
+        h ^= Z_EP[((pos.ep % 8) as usize)]
+    newEp: u32 = 64
+    if mIsDouble(m):
+        newEp = (from + to) / 2
+        h ^= Z_EP[((newEp % 8) as usize)]
+    pos.ep = newEp as u8
+
+    h ^= Z_CASTLE[pos.castling as usize]
+    pos.castling &= castleMaskFor(from) & castleMaskFor(to)
+    h ^= Z_CASTLE[pos.castling as usize]
+
+    if pc == 0 || pc == 6 || cap != 12:
+        pos.halfmove = 0
+    else:
+        pos.halfmove += 1
+
+    if pc == 5:
+        pos.kingSq[0] = to as u8
+    if pc == 11:
+        pos.kingSq[1] = to as u8
+
+    pos.side ^= 1
+    pos.all = pos.occ[0] | pos.occ[1]
+    pos.hash = h
+    return token
+
+unmakeMove(pos: &mut Pos, m: u32, token: u64, keys: &mut []u64) void:
+    prevHash: u64 = keys.pop()
+    from: u32 = mFrom(m)
+    to: u32 = mTo(m)
+    pc: u32 = mPiece(m)
+    cap: u32 = mCap(m)
+    promo: u32 = mPromo(m)
+
+    pos.side ^= 1
+    pos.castling = (token & 15) as u8
+    pos.ep = ((token >> 4) & 127) as u8
+    pos.halfmove = ((token >> 11) as u32)
+
+    moveBit: u64 = (1 as u64 << (from as u64)) | (1 as u64 << (to as u64))
+    if promo != 0:
+        landed: u32 = promo + (6 * (pos.side as u32))
+        pos.pieces[landed as usize] &= ~(1 as u64 << (to as u64))
+        pos.pieces[pc as usize] |= 1 as u64 << (from as u64)
+    else:
+        pos.pieces[pc as usize] ^= moveBit
+    pos.occ[pos.side as usize] ^= moveBit
+    pos.mailbox[from as usize] = pc as u8
+    pos.mailbox[to as usize] = EMPTY
+
+    if cap != 12 && !mIsEp(m):
+        pos.pieces[cap as usize] |= 1 as u64 << (to as u64)
+        pos.occ[(1 as usize) - (pos.side as usize)] |= 1 as u64 << (to as u64)
+        pos.mailbox[to as usize] = cap as u8
+
+    if mIsEp(m):
+        victimSq: u32 = to + 8
+        if pos.side == 0:
+            victimSq = to - 8
+        pos.pieces[cap as usize] |= 1 as u64 << (victimSq as u64)
+        pos.occ[(1 as usize) - (pos.side as usize)] |= 1 as u64 << (victimSq as u64)
+        pos.mailbox[victimSq as usize] = cap as u8
+
+    if mIsCastle(m):
+        if to == 6:
+            pos.pieces[3] &= ~(1 as u64 << 5)
+            pos.pieces[3] |= 1 as u64 << 7
+            pos.occ[0] ^= (1 as u64 << 7) | (1 as u64 << 5)
+            pos.mailbox[5] = EMPTY
+            pos.mailbox[7] = 3
+        elif to == 2:
+            pos.pieces[3] &= ~(1 as u64 << 3)
+            pos.pieces[3] |= 1 as u64 << 0
+            pos.occ[0] ^= (1 as u64 << 0) | (1 as u64 << 3)
+            pos.mailbox[3] = EMPTY
+            pos.mailbox[0] = 3
+        elif to == 62:
+            pos.pieces[9] &= ~(1 as u64 << 61)
+            pos.pieces[9] |= 1 as u64 << 63
+            pos.occ[1] ^= (1 as u64 << 63) | (1 as u64 << 61)
+            pos.mailbox[61] = EMPTY
+            pos.mailbox[63] = 9
+        else:
+            pos.pieces[9] &= ~(1 as u64 << 59)
+            pos.pieces[9] |= 1 as u64 << 56
+            pos.occ[1] ^= (1 as u64 << 56) | (1 as u64 << 59)
+            pos.mailbox[59] = EMPTY
+            pos.mailbox[56] = 9
+
+    if pc == 5:
+        pos.kingSq[0] = from as u8
+    if pc == 11:
+        pos.kingSq[1] = from as u8
+
+    pos.all = pos.occ[0] | pos.occ[1]
+    pos.hash = prevHash
+
+# ---- output helpers ----
+
+writeSquare(sq: u32) void:
+    writeByteRaw((((sq % 8) + 97) as i64))
+    writeByteRaw((((sq / 8) + 49) as i64))
+
+writeMove(m: u32) void:
+    writeSquare(mFrom(m))
+    writeSquare(mTo(m))
+    promo: u32 = mPromo(m)
+    if promo == 1:
+        writeByteRaw(110)
+    elif promo == 2:
+        writeByteRaw(98)
+    elif promo == 3:
+        writeByteRaw(114)
+    elif promo == 4:
+        writeByteRaw(113)
+
+moveMatches(m: u32, from: u32, to: u32, promo: u32) bool:
+    if mFrom(m) != from:
+        return false
+    if mTo(m) != to:
+        return false
+    if mPromo(m) != promo:
+        return false
+    return true
+
+# find the pseudo-legal move matching a from/to/promo triple; 0 when absent
+findMove(pos: &Pos, moves: &[]u32, from: u32, to: u32, promo: u32) u32:
+    for i in 0..moves.len():
+        if moveMatches(moves[i], from, to, promo):
+            return moves[i]
+    return 0
+
+pieceChar(pc: u8) i32:
+    letters: [12]i32 = [80, 78, 66, 82, 81, 75, 112, 110, 98, 114, 113, 107]
+    return letters[pc as usize]

@@ -1,0 +1,47 @@
+import "board.lan"
+
+perft(pos: &mut Pos, depth: i32, moves: &mut []u32, keys: &mut []u64) u64:
+    if depth == 0:
+        return 1
+    base: usize = moves.len()
+    genPseudoMoves(pos, moves)
+    nodes: u64 = 0
+    mover: usize = pos.side as usize
+    while moves.len() > base:
+        m: u32 = moves.pop()
+        token: u64 = makeMove(pos, m, keys)
+        if !sqAttacked(pos, pos.kingSq[mover] as usize, pos.side == 0):
+            if depth == 1:
+                nodes += 1
+            else:
+                nodes += perft(pos, depth - 1, moves, keys)
+        unmakeMove(pos, m, token, keys)
+    return nodes
+
+runCase(name: string, fen: string, depth: i32, expect: u64) void:
+    pos: Pos = blankPos()
+    setFen(&mut pos, fen)
+    moves: []u32 = []u32.with_capacity(8192)
+    keys: []u64 = []u64.with_capacity(1024)
+    start: u64 = Clock.monotonicNanos()
+    got: u64 = perft(&mut pos, depth, &mut moves, &mut keys)
+    ms: u64 = (Clock.monotonicNanos() - start) / 1000000
+    writeRaw(name)
+    writeRaw(": got=")
+    writeIntRaw(got as i64)
+    writeRaw(" expect=")
+    writeIntRaw(expect as i64)
+    writeRaw(" ")
+    if got == expect:
+        writeRaw("OK")
+    else:
+        writeRaw("FAIL")
+    writeRaw(" (")
+    writeIntRaw(ms as i64)
+    writeRaw(" ms)\n")
+
+main() i32:
+    runCase("startpos-d6", START_FEN, 6, 119060324)
+    runCase("pos4-d5", "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", 5, 15833292)
+    runCase("kiwipete-d5", "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", 5, 193690690)
+    return 0

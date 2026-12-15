@@ -1,0 +1,36 @@
+# eval.lan - tapered evaluation (material + piece-square tables from tables.lan)
+# Part of the Mittens chess engine (LannerLang 4.0.0).
+import "board.lan"
+
+static TEMPO: i32 = 12
+
+# Positional weight: piece-square terms are scaled by POS_NUM / POS_DEN.
+# 3/2 = 50% more weight on piece placement. Material is unchanged.
+static POS_NUM: i32 = 3
+static POS_DEN: i32 = 2
+
+# Static evaluation in centipawns from the side to move's perspective.
+# Tapered between midgame and endgame by remaining material phase.
+evaluate(pos: &Pos) i32:
+    mg: i32 = 0
+    eg: i32 = 0
+    phase: i32 = 0
+    for sq in 0..NSQ:
+        pc: u8 = pos.mailbox[sq]
+        if pc == EMPTY:
+            continue
+        p: usize = pc as usize
+        idx: usize = (p * 64) + sq
+        if pc < 6:
+            mg += MAT_MG[p] + (PST_MG[idx] * POS_NUM) / POS_DEN
+            eg += MAT_EG[p] + (PST_EG[idx] * POS_NUM) / POS_DEN
+        else:
+            mg -= MAT_MG[p] + (PST_MG[idx] * POS_NUM) / POS_DEN
+            eg -= MAT_EG[p] + (PST_EG[idx] * POS_NUM) / POS_DEN
+        phase += PHASE_W[p]
+    if phase > PHASE_MAX:
+        phase = PHASE_MAX
+    score: i32 = (mg * phase + eg * (PHASE_MAX - phase)) / PHASE_MAX
+    if pos.side == 1:
+        score = -score
+    return score + TEMPO

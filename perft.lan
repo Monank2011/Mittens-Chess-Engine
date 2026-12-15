@@ -1,0 +1,81 @@
+import "board.lan"
+
+perft(pos: &mut Pos, depth: i32, moves: &mut []u32, keys: &mut []u64) u64:
+    if depth == 0:
+        return 1
+    base: usize = moves.len()
+    genPseudoMoves(pos, moves)
+    nodes: u64 = 0
+    mover: usize = pos.side as usize
+    while moves.len() > base:
+        m: u32 = moves.pop()
+        token: u64 = makeMove(pos, m, keys)
+        if !sqAttacked(pos, pos.kingSq[mover] as usize, pos.side == 0):
+            if depth == 1:
+                nodes += 1
+            else:
+                nodes += perft(pos, depth - 1, moves, keys)
+        unmakeMove(pos, m, token, keys)
+    return nodes
+
+divide(pos: &mut Pos, depth: i32, moves: &mut []u32, keys: &mut []u64) u64:
+    base: usize = moves.len()
+    genPseudoMoves(pos, moves)
+    total: u64 = 0
+    mover: usize = pos.side as usize
+    legal: [256]u32 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    nLegal: i32 = 0
+    while moves.len() > base:
+        m: u32 = moves.pop()
+        token: u64 = makeMove(pos, m, keys)
+        if !sqAttacked(pos, pos.kingSq[mover] as usize, pos.side == 0):
+            legal[nLegal as usize] = m
+            nLegal += 1
+        unmakeMove(pos, m, token, keys)
+    i: i32 = 0
+    while i < nLegal:
+        m: u32 = legal[i as usize]
+        token: u64 = makeMove(pos, m, keys)
+        cnt: u64 = perft(pos, depth - 1, moves, keys)
+        unmakeMove(pos, m, token, keys)
+        writeMove(m)
+        writeRaw(" ")
+        writeIntRaw(cnt as i64)
+        writeRaw("\n")
+        total += cnt
+        i += 1
+    return total
+
+main() i32:
+    fen: string = START_FEN
+    depth: i32 = 4
+    doDivide: bool = true
+    argc: i64 = Args.count() as i64
+    i: i64 = 1
+    while i < argc:
+        arg: string = Args.at(i as usize)
+        if arg.equals("--fen") && i + 1 < argc:
+            fen = Args.at((i + 1) as usize)
+            i += 2
+        elif arg.equals("--depth") && i + 1 < argc:
+            depth = Args.at((i + 1) as usize).parseU64At(0) as i32
+            i += 2
+        elif arg.equals("--divide"):
+            doDivide = true
+            i += 1
+        elif arg.equals("--plain"):
+            doDivide = false
+            i += 1
+        else:
+            i += 1
+    pos: Pos = blankPos()
+    setFen(&mut pos, fen)
+    moves: []u32 = []u32.with_capacity(4096)
+    keys: []u64 = []u64.with_capacity(1024)
+    total: u64 = 0
+    if doDivide:
+        total = divide(&mut pos, depth, &mut moves, &mut keys)
+    writeRaw("total: ")
+    writeIntRaw(total as i64)
+    writeRaw("\n")
+    return 0
