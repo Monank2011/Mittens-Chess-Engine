@@ -29,7 +29,7 @@ isqrt(v: u64) u64:
 # Returns the most visited root move. Side effects (intended):
 #   - TT root entry holds the bandit best move (deep search orders it first)
 #   - history[piece*64+to] boosted by visit counts for quiet root moves
-mctsRoot(pos: &mut Pos, budgetNanos: u64, nodeCap: u64, ttK: &mut []u64, ttD: &mut []u64, kill: &mut []u32, hist: &mut []i32, moves: &mut []u32, keys: &mut []u64) u32:
+mctsRoot(pos: &mut Pos, budgetNanos: u64, nodeCap: u64, kill: &mut []u32, hist: &mut []i32, moves: &mut []u32, keys: &mut []u64, verbose: bool) u32:
     # Fresh stop state, same as searchRoot: the previous search normally
     # ends with StopFlag set (deadline reached or "stop" received), and a
     # leftover StopFlag / expired UseDeadline makes every playout return 0
@@ -86,7 +86,7 @@ mctsRoot(pos: &mut Pos, budgetNanos: u64, nodeCap: u64, ttK: &mut []u64, ttD: &m
         # playout: shallow alpha-beta on the chosen root move
         pm: u32 = rm[bestJ as usize]
         token2: u64 = makeMove(pos, pm, keys)
-        sc: i32 = -negamax(pos, BANDIT_DEPTH, -INFTY, INFTY, 1, ttK, ttD, kill, hist, moves, keys)
+        sc: i32 = -negamax(pos, BANDIT_DEPTH, -INFTY, INFTY, 1, kill, hist, moves, keys)
         unmakeMove(pos, pm, token2, keys)
         vis[bestJ] += 1
         sm[bestJ] += sc
@@ -117,7 +117,7 @@ mctsRoot(pos: &mut Pos, budgetNanos: u64, nodeCap: u64, ttK: &mut []u64, ttD: &m
     bm: u32 = rm[bestIdx as usize]
 
     # seed 1: root TT entry so the deep search orders the bandit move first
-    ttStore(ttK, ttD, pos.hash, ((pos.hash & TT_MASK) as usize), bm, 0 as i32, 1 as i32, B_EXACT, 0 as i32)
+    ttStore(pos.hash, ((pos.hash & TT_MASK) as usize), bm, 0 as i32, 1 as i32, B_EXACT, 0 as i32)
 
     # seed 2: history boosts by visit count for quiet root moves
     j3: i32 = 0
@@ -131,16 +131,17 @@ mctsRoot(pos: &mut Pos, budgetNanos: u64, nodeCap: u64, ttK: &mut []u64, ttD: &m
                 hist[hIdx] = 600000000
         j3 += 1
 
-    writeRaw("info string mcts playouts=")
-    writeIntRaw(total as i64)
-    writeRaw(" best=")
-    writeMove(bm)
-    writeRaw(" visits=")
-    writeIntRaw(vis[bestIdx] as i64)
-    writeRaw(" meanscore=")
-    if vis[bestIdx] > 0:
-        writeIntRaw(((sm[bestIdx] as i64) / (vis[bestIdx] as i64)) as i64)
-    else:
-        writeIntRaw(0)
-    writeRaw("\n")
+    if verbose:
+        writeRaw("info string mcts playouts=")
+        writeIntRaw(total as i64)
+        writeRaw(" best=")
+        writeMove(bm)
+        writeRaw(" visits=")
+        writeIntRaw(vis[bestIdx] as i64)
+        writeRaw(" meanscore=")
+        if vis[bestIdx] > 0:
+            writeIntRaw(((sm[bestIdx] as i64) / (vis[bestIdx] as i64)) as i64)
+        else:
+            writeIntRaw(0)
+        writeRaw("\n")
     return bm

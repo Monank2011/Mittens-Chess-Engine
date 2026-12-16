@@ -1,0 +1,39 @@
+# test_evalbench.lan - micro-benchmark: ns per evaluate() call
+import "board.lan"
+import "eval.lan"
+
+main() i32:
+    pos: Pos = blankPos()
+    setFen(&mut pos, "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
+    # warmup
+    i: usize = 0
+    acc: i32 = 0
+    while i < 100000:
+        acc += evaluate(&pos)
+        i += 1
+    t0: u64 = Clock.monotonicNanos()
+    n: usize = 3000000
+    i = 0
+    while i < n:
+        acc += evaluate(&pos)
+        i += 1
+    dt: i64 = (Clock.monotonicNanos() - t0) as i64
+    perCall: i64 = dt / (n as i64)
+    writeRaw("kiwipete eval ns/call=")
+    writeIntRaw(perCall)
+    writeRaw(" acc=")
+    writeIntRaw(acc as i64)
+    writeRaw("\n")
+
+    pos2: Pos = blankPos()
+    setFen(&mut pos2, "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
+    t2: u64 = Clock.monotonicNanos()
+    i = 0
+    while i < n:
+        acc += evaluate(&pos2)
+        i += 1
+    perCall2: i64 = ((Clock.monotonicNanos() - t2) as i64) / (n as i64)
+    writeRaw("startpos eval ns/call=")
+    writeIntRaw(perCall2)
+    writeRaw("\n")
+    return (acc % 2) as i32

@@ -1,8 +1,15 @@
 # search.lan - alpha-beta search (negamax + PVS), transposition table,
 # quiescence, MVV-LVA / killer / history ordering, null-move pruning, LMR,
-# and time control. Part of the Mittens chess engine (LannerLang 4.0.0).
+# aspiration windows, reverse-futility/futility/late-move pruning, SEE
+# based capture pruning and time control. Part of the Mittens chess engine
+# (LannerLang 4.0.0).
+#
+# Step 7: the transposition table lives in statics (ttables.lan) shared by
+# every search thread (LazySMP). searchRoot/mctsRoot take a `verbose` flag;
+# helper threads search silently and only the main thread prints info lines.
 import "board.lan"
 import "eval.lan"
+import "ttables.lan"
 
 static MATE: i32 = 30000
 static MATE_BOUND: i32 = 29700
@@ -10,7 +17,7 @@ static INFTY: i32 = 31000
 static MAX_PLY: i32 = 96
 
 # transposition table: parallel arrays indexed by (hash & TT_MASK)
-static TT_MASK: u64 = 262143
+static TT_MASK: u64 = 524287
 static B_EXACT: u64 = 1
 static B_LOWER: u64 = 2
 static B_UPPER: u64 = 3
@@ -23,6 +30,10 @@ static mut UseDeadline: bool = false
 static mut ExternalStop: Atomic[u64] = 0
 static mut RootScore: i32 = 0
 static mut LastDepth: i32 = 0
+# 1 while LazySMP helpers are searching: guards TT replacement policy
+static mut SmpActive: u64 = 0
+
+# the shared transposition table (TTK/TTD) and clearTT() live in ttables.lan
 
 checkTime() void:
     if ExternalStop.load() == 1:
@@ -71,14 +82,25 @@ ttDepthOf(data: u64) i32:
 ttBoundOf(data: u64) u64:
     return (data << 5) >> 61
 
-ttStore(ttK: &mut []u64, ttD: &mut []u64, hash: u64, idx: usize, m: u32, score: i32, depth: i32, bound: u64, ply: i32) void:
+ttStore(hash: u64, idx: usize, m: u32, score: i32, depth: i32, bound: u64, ply: i32) void:
     sc: i32 = score
     if sc > MATE_BOUND:
         sc = score + ply
     elif sc < -MATE_BOUND:
         sc = score - ply
-    ttK[idx] = hash
-    ttD[idx] = (m as u64) | (((sc as u64) & 65535) << 32) | (((depth as u64) & 255) << 48) | (bound << 56)
+    packed: u64 = (m as u64) | (((sc as u64) & 65535) << 32) | (((depth as u64) & 255) << 48) | (bound << 56)
+    # LazySMP: while helper threads are also storing, do not let a shallow
+    # entry of a different position evict a much deeper one. The stored
+    # entry's true key is TTK ^ TTD (lockless XOR scheme).
+    if SmpActive == 1:
+        if (TTK[idx] ^ TTD[idx]) != hash:
+            if ttDepthOf(TTD[idx]) > depth:
+                return
+    # lockless XOR slot: data first, then the key word hash ^ data. A
+    # concurrent probe that reads between the two stores sees a mismatched
+    # pair, fails the XOR check, and treats the slot as a miss.
+    TTD[idx] = packed
+    TTK[idx] = hash ^ packed
 
 # ---- move ordering ----
 
@@ -112,6 +134,92 @@ orderScore(m: u32, ttm: u32, k1: u32, k2: u32, hist: &[]i32) i32:
     if hs > 500000000:
         hs = 500000000
     return hs
+
+# ---- static exchange evaluation (SEE) ----
+
+# material value of a piece for exchange purposes (endgame values)
+seeVal(pc: u32) i32:
+    if pc == 12:
+        return 0
+    return MAT_EG[pc as usize]
+
+# all pieces of both colors attacking sq, computed on the occupancy `occ`
+# (not pos.all) so it can track captures as they are simulated
+attackersTo(pos: &Pos, sq: usize, occ: u64) u64:
+    b: u64 = KNIGHT[sq] & (pos.pieces[1] | pos.pieces[7])
+    b = b | (KING[sq] & (pos.pieces[5] | pos.pieces[11]))
+    b = b | (BP_ATT[sq] & pos.pieces[0])
+    b = b | (WP_ATT[sq] & pos.pieces[6])
+    bq: u64 = pos.pieces[2] | pos.pieces[4] | pos.pieces[8] | pos.pieces[10]
+    rq: u64 = pos.pieces[3] | pos.pieces[4] | pos.pieces[9] | pos.pieces[10]
+    b = b | (bishopAttacks(sq, occ) & bq)
+    b = b | (rookAttacks(sq, occ) & rq)
+    return b
+
+# classic swap-list SEE: is the static exchange value of move m >= threshold?
+seeGE(pos: &Pos, m: u32, threshold: i32) bool:
+    to: usize = mTo(m) as usize
+    frm: usize = mFrom(m) as usize
+    one: u64 = 1
+    occ: u64 = pos.all
+    capVal: i32 = seeVal(mCap(m))
+    if mIsEp(m):
+        capVal = seeVal(6)
+        if pos.side == 1:
+            occ = occ ^ (one << ((to - 8) as u64))
+        else:
+            occ = occ ^ (one << ((to + 8) as u64))
+    gains: [32]i32 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    promo: u32 = mPromo(m)
+    onTo: i32 = seeVal(mPiece(m))
+    if promo != 0:
+        onTo = seeVal(promo)
+        gains[0] = capVal + seeVal(promo) - seeVal(mPiece(m))
+    else:
+        gains[0] = capVal
+    occ = (occ ^ (one << (frm as u64))) | (one << (to as u64))
+    stm: usize = (1 as usize) - (pos.side as usize)
+    attackers: u64 = attackersTo(pos, to, occ) & occ
+    d: i32 = 0
+    while true:
+        # least valuable attacker of stm (piece codes are value-ordered)
+        aSq: usize = 64
+        aVal: i32 = 0
+        aIsKing: bool = false
+        p: usize = 0
+        while p < 6:
+            bb: u64 = attackers & pos.pieces[(stm * 6) + p]
+            if bb != 0:
+                aSq = Cpu.ctz(bb) as usize
+                aVal = seeVal(((stm * 6) + p) as u32)
+                if p == 5:
+                    aIsKing = true
+                break
+            p += 1
+        if aSq == 64:
+            break
+        if aIsKing:
+            # the king may only capture if it cannot be recaptured
+            opp: u64 = attackers & pos.occ[(1 as usize) - stm]
+            if opp != 0:
+                break
+        d += 1
+        if d >= 31:
+            break
+        gains[d] = onTo - gains[d - 1]
+        onTo = aVal
+        occ = occ ^ (one << (aSq as u64))
+        attackers = attackersTo(pos, to, occ) & occ
+        stm = (1 as usize) - stm
+    while d > 0:
+        d -= 1
+        v1: i32 = -gains[d]
+        v2: i32 = gains[d + 1]
+        mx: i32 = v1
+        if v2 > mx:
+            mx = v2
+        gains[d] = -mx
+    return gains[0] >= threshold
 
 # ---- quiescence search ----
 
@@ -158,6 +266,15 @@ qsearch(pos: &mut Pos, alphaIn: i32, beta: i32, ply: i32, moves: &mut []u32, key
         if !inChk && mCap(m) == 12 && mPromo(m) == 0:
             i += 1
             continue
+        if !inChk:
+            # delta pruning: captures that cannot possibly raise alpha
+            if mPromo(m) == 0 && best + seeVal(mCap(m)) + 200 <= alpha:
+                i += 1
+                continue
+            # SEE pruning: skip statically losing captures
+            if mPromo(m) == 0 && !seeGE(pos, m, 0):
+                i += 1
+                continue
         mover: usize = pos.side as usize
         token: u64 = makeMove(pos, m, keys)
         if sqAttacked(pos, pos.kingSq[mover] as usize, pos.side == 0):
@@ -181,7 +298,7 @@ qsearch(pos: &mut Pos, alphaIn: i32, beta: i32, ply: i32, moves: &mut []u32, key
 
 # ---- main negamax ----
 
-negamax(pos: &mut Pos, depth: i32, alphaIn: i32, betaIn: i32, ply: i32, ttK: &mut []u64, ttD: &mut []u64, kill: &mut []u32, hist: &mut []i32, moves: &mut []u32, keys: &mut []u64) i32:
+negamax(pos: &mut Pos, depth: i32, alphaIn: i32, betaIn: i32, ply: i32, kill: &mut []u32, hist: &mut []i32, moves: &mut []u32, keys: &mut []u64) i32:
     alpha: i32 = alphaIn
     beta: i32 = betaIn
     alphaOrig: i32 = alphaIn
@@ -210,12 +327,11 @@ negamax(pos: &mut Pos, depth: i32, alphaIn: i32, betaIn: i32, ply: i32, ttK: &mu
     if alpha >= beta:
         return alpha
 
-    # TT probe
+    # TT probe (lockless XOR: verify key word against data)
     ttIdx: usize = (pos.hash & TT_MASK) as usize
-    ttData: u64 = 0
+    ttData: u64 = TTD[ttIdx]
     ttMove: u32 = 0
-    if ttK[ttIdx] == pos.hash:
-        ttData = ttD[ttIdx]
+    if (TTK[ttIdx] ^ ttData) == pos.hash:
         ttMove = ttMoveOf(ttData)
         ttSc: i32 = ttScoreOf(ttData)
         if ttSc > MATE_BOUND:
@@ -231,9 +347,24 @@ negamax(pos: &mut Pos, depth: i32, alphaIn: i32, betaIn: i32, ply: i32, ttK: &mu
             if bnd == B_UPPER && ttSc <= alpha:
                 return ttSc
 
+    # internal iterative reduction: no TT move at a deep node means the
+    # ordering will be poor - search a ply shallower to fill the TT first
+    if ttMove == 0 && depth >= 4 && !inChk:
+        depth -= 1
+
+    # static exchange / static eval stage. The aggressive depth prunings
+    # below (RFP, futility, late-move) are gated to null-window (non-PV)
+    # nodes: full-window PV searches - notably the MCTS bandit playouts -
+    # must stay exact or their scores misrank the root moves.
+    nullWin: bool = beta - alpha == 1
     staticEval: i32 = 0
     if !inChk:
         staticEval = evaluate(pos)
+
+    # reverse futility pruning: at shallow depth a static eval clearly above
+    # beta makes the search result predictable
+    if nullWin && !inChk && ply > 0 && depth <= 7 && staticEval - 75 * depth >= beta:
+        return staticEval
 
     # null-move pruning
     if !inChk && depth >= 3 && staticEval >= beta && ply > 0 && hasNonPawn(pos):
@@ -247,7 +378,7 @@ negamax(pos: &mut Pos, depth: i32, alphaIn: i32, betaIn: i32, ply: i32, ttK: &mu
         r: i32 = 2 + (depth / 4)
         if r > 5:
             r = 5
-        sc: i32 = -negamax(pos, depth - r - 1, -beta, -beta + 1, ply + 1, ttK, ttD, kill, hist, moves, keys)
+        sc: i32 = -negamax(pos, depth - r - 1, -beta, -beta + 1, ply + 1, kill, hist, moves, keys)
         pos.side ^= 1
         pos.hash = pos.hash ^ Z_SIDE
         if token != 64:
@@ -293,22 +424,42 @@ negamax(pos: &mut Pos, depth: i32, alphaIn: i32, betaIn: i32, ply: i32, ttK: &mu
         legalMoves += 1
         givesCheck: bool = inCheck(pos)
         isQuiet: bool = mCap(m) == 12 && mPromo(m) == 0
+        # futility / late-move pruning, null-window nodes only. The position
+        # is already made here, so a skipped move MUST be unmade before
+        # continuing (unbalancing makeMove/unmakeMove corrupts the search).
+        if nullWin && legalMoves > 1 && !inChk && !givesCheck && isQuiet:
+            if depth <= 6 && staticEval + 80 + 65 * depth <= alpha && m != k1 && m != k2:
+                unmakeMove(pos, m, token, keys)
+                i += 1
+                continue
+            if depth <= 3 && legalMoves > 3 + depth * depth:
+                unmakeMove(pos, m, token, keys)
+                i += 1
+                continue
         sc: i32 = 0
         if legalMoves == 1:
-            sc = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, ttK, ttD, kill, hist, moves, keys)
+            sc = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, kill, hist, moves, keys)
         else:
             red: i32 = 0
-            if depth >= 3 && legalMoves >= 4 && isQuiet && !inChk && !givesCheck:
-                red = 1
-                if legalMoves >= 12:
-                    red = 2
-                if depth - 1 - red < 1:
+            if depth >= 3 && legalMoves >= 3 && isQuiet && !inChk && !givesCheck && m != k1 && m != k2:
+                # log-based late move reductions: R = 0.77 + ln(d)*ln(m)/2.36
+                dd: i32 = depth
+                if dd > 32:
+                    dd = 32
+                lm: i32 = legalMoves
+                if lm > 64:
+                    lm = 64
+                r100: i32 = 77 + ((LMR_LOGD[dd as usize] * LMR_LOGM[lm as usize]) / 23600)
+                red = r100 / 100
+                if red > depth - 2:
                     red = depth - 2
-            sc = -negamax(pos, depth - 1 - red, -alpha - 1, -alpha, ply + 1, ttK, ttD, kill, hist, moves, keys)
+                if red < 0:
+                    red = 0
+            sc = -negamax(pos, depth - 1 - red, -alpha - 1, -alpha, ply + 1, kill, hist, moves, keys)
             if sc > alpha && red > 0:
-                sc = -negamax(pos, depth - 1, -alpha - 1, -alpha, ply + 1, ttK, ttD, kill, hist, moves, keys)
+                sc = -negamax(pos, depth - 1, -alpha - 1, -alpha, ply + 1, kill, hist, moves, keys)
             if sc > alpha && sc < beta:
-                sc = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, ttK, ttD, kill, hist, moves, keys)
+                sc = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, kill, hist, moves, keys)
         unmakeMove(pos, m, token, keys)
         if StopFlag:
             if bestScore > -INFTY:
@@ -320,15 +471,33 @@ negamax(pos: &mut Pos, depth: i32, alphaIn: i32, betaIn: i32, ply: i32, ttK: &mu
         if sc > alpha:
             alpha = sc
             if isQuiet:
+                # saturating ("gravity") history bonus keeps values bounded
                 hIdx: usize = (((mPiece(m) * 64) + mTo(m)) as usize)
-                bonus: i32 = depth * depth
-                if hist[hIdx] < 800000000:
-                    hist[hIdx] += bonus
+                bns: i32 = depth * depth * 16
+                if bns > 2400:
+                    bns = 2400
+                hv: i32 = hist[hIdx]
+                hist[hIdx] = hv + bns - ((hv * bns) / 16384)
                 slot: usize = ((ply * 2) as usize)
                 if kill[slot] != m:
                     kill[slot + 1] = kill[slot]
                     kill[slot] = m
         if alpha >= beta:
+            # history malus for the quiets that were tried before the cutoff.
+            # The already-processed moves sit in moves[base..i); no separate
+            # per-node bookkeeping is needed (skipped/illegal quiets add
+            # only harmless noise).
+            m2: usize = base
+            while m2 < i:
+                mm: u32 = moves[m2]
+                if mm != m && mCap(mm) == 12 && mPromo(mm) == 0:
+                    hIdx2: usize = (((mPiece(mm) * 64) + mTo(mm)) as usize)
+                    mns: i32 = depth * depth * 12
+                    if mns > 2000:
+                        mns = 2000
+                    hv2: i32 = hist[hIdx2]
+                    hist[hIdx2] = hv2 - mns + ((hv2 * mns) / 16384)
+                m2 += 1
             break
         i += 1
 
@@ -346,12 +515,12 @@ negamax(pos: &mut Pos, depth: i32, alphaIn: i32, betaIn: i32, ply: i32, ttK: &mu
         bound = B_LOWER
     elif bestScore <= alphaOrig:
         bound = B_UPPER
-    ttStore(ttK, ttD, pos.hash, ttIdx, bestMove, bestScore, depth, bound, ply)
+    ttStore(pos.hash, ttIdx, bestMove, bestScore, depth, bound, ply)
     return bestScore
 
 # ---- root search: iterative deepening ----
 
-pvWalk(pos: &mut Pos, ttK: &[]u64, ttD: &[]u64, keys: &mut []u64) void:
+pvWalk(pos: &mut Pos, keys: &mut []u64) void:
     # print the principal variation extracted from the TT (max 10 plies),
     # collecting undo tokens so the position can be fully rewound
     toks: [10]u64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -359,9 +528,10 @@ pvWalk(pos: &mut Pos, ttK: &[]u64, ttD: &[]u64, keys: &mut []u64) void:
     made: i32 = 0
     while made < 10:
         idx: usize = (pos.hash & TT_MASK) as usize
-        if ttK[idx] != pos.hash:
+        pd: u64 = TTD[idx]
+        if (TTK[idx] ^ pd) != pos.hash:
             break
-        m: u32 = ttMoveOf(ttD[idx])
+        m: u32 = ttMoveOf(pd)
         if m == 0:
             break
         token: u64 = makeMove(pos, m, keys)
@@ -379,7 +549,7 @@ pvWalk(pos: &mut Pos, ttK: &[]u64, ttD: &[]u64, keys: &mut []u64) void:
         unmakeMove(pos, ms[made as usize], toks[made as usize], keys)
     return
 
-searchRoot(pos: &mut Pos, maxDepth: i32, timeMs: u64, ttK: &mut []u64, ttD: &mut []u64, kill: &mut []u32, hist: &mut []i32, moves: &mut []u32, keys: &mut []u64) u32:
+searchRoot(pos: &mut Pos, maxDepth: i32, timeMs: u64, kill: &mut []u32, hist: &mut []i32, moves: &mut []u32, keys: &mut []u64, verbose: bool) u32:
     Nodes = 0
     StopFlag = false
     LastDepth = 0
@@ -391,68 +561,118 @@ searchRoot(pos: &mut Pos, maxDepth: i32, timeMs: u64, ttK: &mut []u64, ttD: &mut
         UseDeadline = false
     start: u64 = Clock.monotonicNanos()
     bestOverall: u32 = 0
+    prevScore: i32 = 0
     d: i32 = 1
     while d <= maxDepth && !StopFlag:
         alpha: i32 = -INFTY
-        base: usize = moves.len()
-        genPseudoMoves(pos, moves)
-        mover: usize = pos.side as usize
-        ttIdx: usize = (pos.hash & TT_MASK) as usize
-        ttm: u32 = 0
-        if ttK[ttIdx] == pos.hash:
-            ttm = ttMoveOf(ttD[ttIdx])
-        end: usize = moves.len()
+        beta: i32 = INFTY
+        if d >= 5:
+            alpha = prevScore - 25
+            beta = prevScore + 25
         bestD: u32 = 0
         bestSc: i32 = -INFTY
-        i: usize = base
-        while i < end:
-            bestI: usize = i
-            bs: i32 = orderScore(moves[i], ttm, 0 as u32, 0 as u32, hist)
-            j: usize = i + 1
-            while j < end:
-                s2: i32 = orderScore(moves[j], ttm, 0 as u32, 0 as u32, hist)
-                if s2 > bs:
-                    bs = s2
-                    bestI = j
-                j += 1
-            tmp: u32 = moves[i]
-            moves[i] = moves[bestI]
-            moves[bestI] = tmp
-            m: u32 = moves[i]
-            token: u64 = makeMove(pos, m, keys)
-            if sqAttacked(pos, pos.kingSq[mover] as usize, pos.side == 0):
+        widen: i32 = 0
+        ttIdx: usize = (pos.hash & TT_MASK) as usize
+        # aspiration retry loop: re-search with a wider window on fails
+        while !StopFlag:
+            base: usize = moves.len()
+            genPseudoMoves(pos, moves)
+            mover: usize = pos.side as usize
+            ttm: u32 = 0
+            ttrd: u64 = TTD[ttIdx]
+            if (TTK[ttIdx] ^ ttrd) == pos.hash:
+                ttm = ttMoveOf(ttrd)
+            end: usize = moves.len()
+            passBest: u32 = 0
+            passSc: i32 = -INFTY
+            passAlpha: i32 = alpha
+            searched: i32 = 0
+            i: usize = base
+            while i < end:
+                # selection-sort step: bring the best-ordered move to i
+                bestI: usize = i
+                bs: i32 = orderScore(moves[i], ttm, 0 as u32, 0 as u32, hist)
+                j: usize = i + 1
+                while j < end:
+                    s2: i32 = orderScore(moves[j], ttm, 0 as u32, 0 as u32, hist)
+                    if s2 > bs:
+                        bs = s2
+                        bestI = j
+                    j += 1
+                tmp: u32 = moves[i]
+                moves[i] = moves[bestI]
+                moves[bestI] = tmp
+                m: u32 = moves[i]
+                token: u64 = makeMove(pos, m, keys)
+                if sqAttacked(pos, pos.kingSq[mover] as usize, pos.side == 0):
+                    unmakeMove(pos, m, token, keys)
+                    i += 1
+                    continue
+                searched += 1
+                sc: i32 = 0
+                # principal variation search at the root
+                if searched == 1:
+                    sc = -negamax(pos, d - 1, -beta, -passAlpha, 1, kill, hist, moves, keys)
+                else:
+                    if passAlpha > -30000:
+                        sc = -negamax(pos, d - 1, -passAlpha - 1, -passAlpha, 1, kill, hist, moves, keys)
+                        if sc > passAlpha && sc < beta:
+                            sc = -negamax(pos, d - 1, -beta, -passAlpha, 1, kill, hist, moves, keys)
+                    else:
+                        sc = -negamax(pos, d - 1, -beta, -passAlpha, 1, kill, hist, moves, keys)
                 unmakeMove(pos, m, token, keys)
+                if StopFlag:
+                    break
+                if sc > passSc:
+                    passSc = sc
+                    passBest = m
+                if sc > passAlpha:
+                    passAlpha = sc
                 i += 1
-                continue
-            sc: i32 = -negamax(pos, d - 1, -INFTY, -alpha, 1, ttK, ttD, kill, hist, moves, keys)
-            unmakeMove(pos, m, token, keys)
-            if StopFlag:
+            while moves.len() > base:
+                moves.pop()
+            if StopFlag || passBest == 0:
                 break
-            if sc > bestSc:
-                bestSc = sc
-                bestD = m
-            if sc > alpha:
-                alpha = sc
-            i += 1
-        while moves.len() > base:
-            moves.pop()
+            if passSc <= alpha:
+                # fail low: widen the lower bound and retry
+                widen += 1
+                if widen >= 3:
+                    alpha = -INFTY
+                else:
+                    w: i32 = 25 << widen
+                    alpha = prevScore - w
+                continue
+            if passSc >= beta:
+                # fail high: widen the upper bound and retry
+                widen += 1
+                if widen >= 3:
+                    beta = INFTY
+                else:
+                    w2: i32 = 25 << widen
+                    beta = prevScore + w2
+                continue
+            bestD = passBest
+            bestSc = passSc
+            break
         if !StopFlag && bestD != 0:
             bestOverall = bestD
             RootScore = bestSc
+            prevScore = bestSc
             LastDepth = d
-            ttStore(ttK, ttD, pos.hash, ttIdx, bestD, bestSc, d, B_EXACT, 0)
-            elapsed: u64 = (Clock.monotonicNanos() - start) / 1000000
-            writeRaw("info depth ")
-            writeIntRaw(d as i64)
-            writeRaw(" score ")
-            writeIntRaw(bestSc as i64)
-            writeRaw(" nodes ")
-            writeIntRaw(Nodes as i64)
-            writeRaw(" time ")
-            writeIntRaw(elapsed as i64)
-            writeRaw(" pv")
-            pvWalk(pos, ttK, ttD, keys)
-            writeRaw("\n")
+            ttStore(pos.hash, ttIdx, bestD, bestSc, d, B_EXACT, 0)
+            if verbose:
+                elapsed: u64 = (Clock.monotonicNanos() - start) / 1000000
+                writeRaw("info depth ")
+                writeIntRaw(d as i64)
+                writeRaw(" score ")
+                writeIntRaw(bestSc as i64)
+                writeRaw(" nodes ")
+                writeIntRaw(Nodes as i64)
+                writeRaw(" time ")
+                writeIntRaw(elapsed as i64)
+                writeRaw(" pv")
+                pvWalk(pos, keys)
+                writeRaw("\n")
         if bestSc > MATE_BOUND:
             break
         d += 1

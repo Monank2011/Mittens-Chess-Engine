@@ -1,4 +1,4 @@
-# uci.lan - UCI interface for Mittens 3.0 (LannerLang 4.0.0), Step 3.
+# uci.lan - UCI interface for Mittens 2 (LannerLang 4.0.0), Step 3.
 # Threads: main loop parses commands; each "go" spawns the search worker.
 # The game crosses threads through STATIC ARRAYS/SCALARS ONLY (static
 # strings are not reliable cross-function in the native backend): the start
@@ -32,6 +32,9 @@ static mut GoDepth: i32 = 0
 static mut GoMovetime: u64 = 0
 static mut GoInfinite: u64 = 0
 static mut GoMode: u64 = 0
+# LazySMP: 1 = single thread (identical to Step 6), up to 4 = main search
+# plus helper threads sharing one transposition table
+static mut ThreadsOpt: u64 = 1
 
 # find the first occurrence of kw at/after fromIdx; -1 if absent
 findKw(line: string, kw: string, fromIdx: usize) i64:
@@ -226,28 +229,89 @@ parseGo(line: string) void:
     if idx >= 0:
         GoMode = 2
 
-goWorker() void:
-    pos: Pos = blankPos()
+# time budget in ms for this "go" (0 = untimed: depth/infinite)
+goTimeMs(pos: &Pos) u64:
+    if GoMovetime > 0:
+        return GoMovetime
+    if GoDepth > 0:
+        return 0
+    if GoInfinite == 1:
+        return 0
+    myTime: u64 = GoBtime
+    myInc: u64 = GoBinc
+    if pos.side == 0:
+        myTime = GoWtime
+        myInc = GoWinc
+    if myTime == 0:
+        myTime = 100
+    mtg: u64 = GoMtg
+    if mtg == 0 || mtg > 40:
+        mtg = 28
+    budget: u64 = (myTime / (mtg + 2)) + ((myInc * 3) / 4)
+    third: u64 = myTime / 3
+    if budget > third:
+        budget = third
+    if budget < 15:
+        budget = 15
+    if budget > myTime:
+        budget = myTime
+    return budget
+
+# rebuild the current game position from the shared static snapshots;
+# used by goWorker and the LazySMP helpers
+rebuildPos(pos: &mut Pos, keys: &mut []u64) void:
     for sq in 0..NSQ:
         pos.mailbox[sq] = StartMB[sq]
     pos.side = StartSide
     pos.castling = StartCast
     pos.ep = StartEp
     pos.halfmove = StartHm
-    deriveFromMailbox(&mut pos)
-    moves: []u32 = []u32.with_capacity(8192)
-    keys: []u64 = []u64.with_capacity(2048)
+    deriveFromMailbox(pos)
     i: u32 = 0
     while i < GameLen:
-        makeMove(&mut pos, GameMoves[i as usize], &mut keys)
+        makeMove(pos, GameMoves[i as usize], keys)
         i += 1
-    ttK: []u64 = []u64.with_capacity(262144)
-    ttD: []u64 = []u64.with_capacity(262144)
-    k: usize = 0
-    while k < 262144:
-        ttK.push(0)
-        ttD.push(0)
-        k += 1
+
+# one LazySMP helper: a silent deep search on the shared TT. The result is
+# discarded - the helper only warms the table for the main search. Returns
+# immediately unless ThreadsOpt >= minThreads (slot gating).
+smpHelperN(minThreads: u64) void:
+    if ThreadsOpt < minThreads:
+        return
+    pos: Pos = blankPos()
+    keys: []u64 = []u64.with_capacity(2048)
+    rebuildPos(&mut pos, &mut keys)
+    moves: []u32 = []u32.with_capacity(8192)
+    kill: []u32 = []u32.with_capacity(256)
+    h: usize = 0
+    while h < 256:
+        kill.push(0)
+        h += 1
+    hist: []i32 = []i32.with_capacity(768)
+    g: usize = 0
+    while g < 768:
+        hist.push(0)
+        g += 1
+    depthCap: i32 = 64
+    if GoDepth > 0:
+        depthCap = GoDepth
+    tms: u64 = goTimeMs(&pos)
+    searchRoot(&mut pos, depthCap, tms, &mut kill, &mut hist, &mut moves, &mut keys, false)
+
+smpHelperA() void:
+    smpHelperN(2)
+
+smpHelperB() void:
+    smpHelperN(3)
+
+smpHelperC() void:
+    smpHelperN(4)
+
+goWorker() void:
+    pos: Pos = blankPos()
+    keys: []u64 = []u64.with_capacity(2048)
+    rebuildPos(&mut pos, &mut keys)
+    moves: []u32 = []u32.with_capacity(8192)
     kill: []u32 = []u32.with_capacity(256)
     h: usize = 0
     while h < 256:
@@ -259,47 +323,35 @@ goWorker() void:
         hist.push(0)
         g += 1
 
-    timeMs: u64 = 0
+    timeMs: u64 = goTimeMs(&pos)
     depth: i32 = 64
-    if GoMovetime > 0:
-        timeMs = GoMovetime
-    elif GoDepth > 0:
-        timeMs = 0
+    if GoDepth > 0:
         depth = GoDepth
-    elif GoInfinite == 1:
-        timeMs = 0
-    else:
-        myTime: u64 = GoBtime
-        myInc: u64 = GoBinc
-        if pos.side == 0:
-            myTime = GoWtime
-            myInc = GoWinc
-        if myTime == 0:
-            myTime = 100
-        mtg: u64 = GoMtg
-        if mtg == 0 || mtg > 40:
-            mtg = 28
-        budget: u64 = (myTime / (mtg + 2)) + ((myInc * 3) / 4)
-        third: u64 = myTime / 3
-        if budget > third:
-            budget = third
-        if budget < 15:
-            budget = 15
-        if budget > myTime:
-            budget = myTime
-        timeMs = budget
+
+    # LazySMP: with Threads >= 2, helper threads deep-search the same
+    # position on the shared TT. They are spawned unconditionally and gate
+    # themselves on ThreadsOpt, so the single-thread path is untouched.
+    if ThreadsOpt >= 2:
+        SmpActive = 1
+    ha: Thread = Thread.spawn(smpHelperA)
+    hb: Thread = Thread.spawn(smpHelperB)
+    hc: Thread = Thread.spawn(smpHelperC)
 
     best: u32 = 0
     if GoMode == 2:
         dl: u64 = Clock.deadlineAfterNanos(timeMs * 1000000)
-        best = mctsRoot(&mut pos, dl, 4000000 as u64, &mut ttK, &mut ttD, &mut kill, &mut hist, &mut moves, &mut keys)
+        best = mctsRoot(&mut pos, dl, 4000000 as u64, &mut kill, &mut hist, &mut moves, &mut keys, true)
     elif GoMode == 1:
-        best = searchRoot(&mut pos, depth, timeMs, &mut ttK, &mut ttD, &mut kill, &mut hist, &mut moves, &mut keys)
+        best = searchRoot(&mut pos, depth, timeMs, &mut kill, &mut hist, &mut moves, &mut keys, true)
     else:
-        shortMode: bool = timeMs > 0 && timeMs < 120
+        # Short mode: with very tiny budgets (<50 ms) the iterative-deepening
+        # search cannot complete enough depth to beat the PUCT root bandit,
+        # so the bandit result is played directly. Above that, the (much
+        # deeper) alpha-beta search plays, seeded by the bandit.
+        shortMode: bool = timeMs > 0 && timeMs < 50
         if shortMode:
             dl2: u64 = Clock.deadlineAfterNanos(timeMs * 1000000)
-            best = mctsRoot(&mut pos, dl2, 2000000 as u64, &mut ttK, &mut ttD, &mut kill, &mut hist, &mut moves, &mut keys)
+            best = mctsRoot(&mut pos, dl2, 2000000 as u64, &mut kill, &mut hist, &mut moves, &mut keys, true)
         else:
             banditMs: u64 = timeMs / 8
             if timeMs == 0:
@@ -313,7 +365,7 @@ goWorker() void:
             # bandit phase (or the deep search is aborted before depth 1),
             # bestmove falls back to the move the mcts info line just
             # advertised instead of an arbitrary first legal move.
-            best = mctsRoot(&mut pos, dl3, 2000000 as u64, &mut ttK, &mut ttD, &mut kill, &mut hist, &mut moves, &mut keys)
+            best = mctsRoot(&mut pos, dl3, 2000000 as u64, &mut kill, &mut hist, &mut moves, &mut keys, true)
             if ExternalStop.load() == 0:
                 # remaining time for the deep phase. timeMs == 0 means an
                 # untimed go ("infinite"/"depth"): timeMs - banditMs would
@@ -323,7 +375,17 @@ goWorker() void:
                 remaining: u64 = 0
                 if timeMs > banditMs:
                     remaining = timeMs - banditMs
-                best = searchRoot(&mut pos, depth, remaining, &mut ttK, &mut ttD, &mut kill, &mut hist, &mut moves, &mut keys)
+                best = searchRoot(&mut pos, depth, remaining, &mut kill, &mut hist, &mut moves, &mut keys, true)
+
+    # stop the helpers (they gate on ExternalStop via checkTime) and wait
+    # for them so they can never overlap the next command
+    if ThreadsOpt >= 2:
+        ExternalStop.store(1)
+    ha.join()
+    hb.join()
+    hc.join()
+    SmpActive = 0
+
     if best == 0:
         best = firstLegalMove(&mut pos, &mut moves, &mut keys)
     # Release the main loop before the final write: a command arriving in
@@ -350,15 +412,29 @@ main() i32:
         if line.equals("quit"):
             running = false
         elif line.equals("uci"):
-            writeRaw("id name Mittens 3.0\n")
-            writeRaw("id author Mittens Crew\n")
+            writeRaw("id name Mittens 2\n")
+            writeRaw("id author Monank Gohil\n")
+            writeRaw("option name Threads type spin default 1 min 1 max 4\n")
             writeRaw("uciok\n")
         elif line.equals("isready"):
             writeRaw("readyok\n")
         elif line.equals("ucinewgame"):
             GameLen = 0
+            clearTT()
         elif line.equals("stop"):
             ExternalStop.store(1)
+        elif line.startsWith("setoption"):
+            # "setoption name Threads value N" (1..4, clamped)
+            ti: i64 = findKw(line, "Threads", 10)
+            if ti >= 0:
+                vi: i64 = findKw(line, "value", ti as usize)
+                if vi >= 0:
+                    nv: u64 = parseNumAt(line, vi + 5)
+                    if nv < 1:
+                        nv = 1
+                    if nv > 4:
+                        nv = 4
+                    ThreadsOpt = nv
         elif line.startsWith("position"):
             applyPosition(line)
         elif line.startsWith("go"):
@@ -366,6 +442,7 @@ main() i32:
             ExternalStop.store(0)
             Active.store(1)
             worker: Thread = Thread.spawn(goWorker)
+            quitNow: bool = false
             while Active.load() != 0:
                 if Stdin.hasInput():
                     cmd: string = Stdin.readLine()
@@ -374,9 +451,16 @@ main() i32:
                     elif cmd.equals("quit"):
                         ExternalStop.store(1)
                         running = false
+                        # exit without join(): if the worker were ever stuck,
+                        # returning from main still terminates the process
+                        # (and the worker thread with it) instead of hanging.
+                        quitNow = true
+                        break
                     elif cmd.equals("isready"):
                         writeRaw("readyok\n")
                 else:
                     Thread.yield()
+            if quitNow:
+                return 0
             worker.join()
     return 0

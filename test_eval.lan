@@ -1,0 +1,41 @@
+# test_eval.lan - verify static evaluate() on crafted FENs against the
+# expected values (hand-modeled reference: scripts/evalref.py reproduces the
+# Step-6 eval exactly, and the values below are its Step-7 retune output)
+import "board.lan"
+import "eval.lan"
+
+checkFen(tag: string, fen: string, expect: i32) i32:
+    pos: Pos = blankPos()
+    setFen(&mut pos, fen)
+    v: i32 = evaluate(&pos)
+    writeRaw(tag)
+    writeRaw(" eval=")
+    writeIntRaw(v as i64)
+    if v == expect:
+        writeRaw("  OK\n")
+        return 0
+    writeRaw("  FAIL (want ")
+    writeIntRaw(expect as i64)
+    writeRaw(")\n")
+    return 1
+
+main() i32:
+    fails: i32 = 0
+    fails += checkFen("t0-startpos   ", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 12)
+    fails += checkFen("t1-outpost    ", "4k3/pppnpppp/8/3N4/2P1P3/8/PPP2PPP/4K3 w - - 0 1", 118)
+    fails += checkFen("t2-no-outpost ", "4k3/pp1npppp/2p5/3N4/2P1P3/8/PPP2PPP/4K3 w - - 0 1", 107)
+    fails += checkFen("t3-rook7      ", "4k3/2R5/8/8/8/8/8/4K3 w - - 0 1", 574)
+    fails += checkFen("t4-behind     ", "4k3/8/8/8/8/P7/8/R3K3 w - - 0 1", 628)
+    fails += checkFen("t5-supported  ", "4k3/8/8/8/P7/1P6/8/4K3 w - - 0 1", 271)
+    fails += checkFen("t6-diag-bishop", "4k3/8/8/8/8/6P1/8/4KB2 w - - 0 1", 383)
+    fails += checkFen("t7-bad-bishop ", "4k3/8/8/8/8/8/PPPPPPPP/4KB2 w - - 0 1", 1110)
+    fails += checkFen("t8-enemy-front ", "4k3/8/8/8/8/4p3/8/4R1K1 w - - 0 1", 354)
+    fails += checkFen("t9-enemy-behind", "4k3/8/8/4R3/8/4p3/8/6K1 w - - 0 1", 382)
+    fails += checkFen("ta-diag-b2     ", "4k3/8/8/8/8/6P1/1B6/4K3 w - - 0 1", 387)
+    fails += checkFen("tb-diag-blocked", "4k3/8/8/8/8/3P4/1B6/4K3 w - - 0 1", 391)
+    fails += checkFen("tc-black-outpost", "4k3/ppp2ppp/8/2p1p3/3n4/8/PPPNPPPP/4K3 b - - 0 1", 118)
+    fails += checkFen("td-black-rook2  ", "4k3/8/8/8/8/8/2r5/4K3 b - - 0 1", 574)
+    writeRaw("fails=")
+    writeIntRaw(fails as i64)
+    writeRaw("\n")
+    return fails

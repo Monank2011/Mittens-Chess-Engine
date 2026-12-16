@@ -1,13 +1,34 @@
-# eval.lan - tapered evaluation (material + piece-square tables from tables.lan)
-# Part of the Mittens chess engine (LannerLang 4.0.0).
+# eval.lan - tapered evaluation: material + piece-square tables, pawn
+# structure (passed/isolated/doubled), bishop pair, rook open files, king
+# pawn shield, plus GM concept bonuses: knight outposts, rook on the 7th,
+# rooks behind passed pawns, supported passers, unobstructed long-diagonal
+# bishops and bad bishops. Part of the Mittens chess engine (LannerLang 4.0.0).
+#
+# Step 7 style retune ("super positional", to contrast with the aggressive
+# older-brother engine Trishul): structure and placement terms were boosted
+# (outposts, open files, bishop pair, bad bishop, doubled/isolated pawns,
+# Tarrasch rooks, long diagonals), the attacking rook-on-7th bonus was
+# damped, and an early-queen-development penalty was added (mg only).
+#
+# Step 7 speed: the board walk iterates piece bitboards with ctz loops
+# instead of scanning all 64 mailbox squares; values are identical per term.
 import "board.lan"
 
 static TEMPO: i32 = 12
 
-# Positional weight: piece-square terms are scaled by POS_NUM / POS_DEN.
-# 3/2 = 50% more weight on piece placement. Material is unchanged.
-static POS_NUM: i32 = 3
-static POS_DEN: i32 = 2
+# SWAR population count of a u64 bitboard
+popcnt(xIn: u64) i32:
+    x: u64 = xIn
+    x = x - ((x >> 1) & 6148914691236517205)
+    x = (x & 3689348814741910323) + ((x >> 2) & 3689348814741910323)
+    x = (x + (x >> 4)) & 1085102592571150095
+    x = x * 72340172838076673
+    return (x >> 56) as i32
+
+# white minor pieces still on their home squares: b1, c1, f1, g1
+static W_MINOR_HOME: u64 = 102
+# black minors on b8, c8, f8, g8
+static B_MINOR_HOME: u64 = 7349874591868649472
 
 # Static evaluation in centipawns from the side to move's perspective.
 # Tapered between midgame and endgame by remaining material phase.
@@ -15,21 +36,274 @@ evaluate(pos: &Pos) i32:
     mg: i32 = 0
     eg: i32 = 0
     phase: i32 = 0
-    for sq in 0..NSQ:
-        pc: u8 = pos.mailbox[sq]
-        if pc == EMPTY:
-            continue
-        p: usize = pc as usize
-        idx: usize = (p * 64) + sq
-        if pc < 6:
-            mg += MAT_MG[p] + (PST_MG[idx] * POS_NUM) / POS_DEN
-            eg += MAT_EG[p] + (PST_EG[idx] * POS_NUM) / POS_DEN
-        else:
-            mg -= MAT_MG[p] + (PST_MG[idx] * POS_NUM) / POS_DEN
-            eg -= MAT_EG[p] + (PST_EG[idx] * POS_NUM) / POS_DEN
-        phase += PHASE_W[p]
+    wp: u64 = pos.pieces[0]
+    bp: u64 = pos.pieces[6]
+    one: u64 = 1
+    wpPassers: u64 = 0
+    bpPassers: u64 = 0
+
+    # material + PST + per-piece concepts, one ctz loop per piece type
+    bb: u64 = wp
+    while bb != 0:
+        sq: usize = Cpu.ctz(bb) as usize
+        bb = bb & (bb - one)
+        mg += MAT_MG[0] + PST_MG[sq]
+        eg += MAT_EG[0] + PST_EG[sq]
+        phase += PHASE_W[0]
+        # white pawn: passed and isolated tests
+        if (bp & PASSED_W[sq]) == 0:
+            wr: usize = sq / 8
+            mg += PASSED_MG[wr]
+            eg += PASSED_EG[wr]
+            wpPassers = wpPassers | (one << (sq as u64))
+        if (wp & ADJ_FILES[sq]) == 0:
+            mg -= 14
+            eg -= 16
+
+    bb = pos.pieces[1]
+    while bb != 0:
+        sq: usize = Cpu.ctz(bb) as usize
+        bb = bb & (bb - one)
+        mg += MAT_MG[1] + PST_MG[64 + sq]
+        eg += MAT_EG[1] + PST_EG[64 + sq]
+        phase += PHASE_W[1]
+        # white knight outpost: ranks 4-6, protected by a pawn and
+        # impossible to challenge by an enemy pawn
+        nkr: usize = sq / 8
+        if nkr >= 3 && nkr <= 5:
+            if (wp & BP_ATT[sq]) != 0 && (bp & WP_ATT[sq]) == 0:
+                mg += 36
+                eg += 22
+
+    bb = pos.pieces[2]
+    while bb != 0:
+        sq: usize = Cpu.ctz(bb) as usize
+        bb = bb & (bb - one)
+        mg += MAT_MG[2] + PST_MG[128 + sq]
+        eg += MAT_EG[2] + PST_EG[128 + sq]
+        phase += PHASE_W[2]
+        # white bishop: unobstructed long diagonal, and bad-bishop
+        # penalty for own pawns sitting on its square color
+        if LONGDIAG[sq] != 0 && (wp & LONGDIAG[sq]) == 0:
+            mg += 16
+            eg += 8
+        parc: usize = ((sq % 8) + (sq / 8)) & 1
+        ownSame: i32 = popcnt(wp & COLOR_MASKS[parc])
+        mg -= ownSame * 6
+        eg -= ownSame * 4
+
+    bb = pos.pieces[3]
+    while bb != 0:
+        sq: usize = Cpu.ctz(bb) as usize
+        bb = bb & (bb - one)
+        mg += MAT_MG[3] + PST_MG[192 + sq]
+        eg += MAT_EG[3] + PST_EG[192 + sq]
+        phase += PHASE_W[3]
+        # white rook: open / semi-open file
+        wf: usize = sq % 8
+        if ((wp | bp) & FILE_MASK[wf]) == 0:
+            mg += 30
+            eg += 14
+        elif (wp & FILE_MASK[wf]) == 0:
+            mg += 14
+            eg += 9
+
+    bb = pos.pieces[4]
+    while bb != 0:
+        sq: usize = Cpu.ctz(bb) as usize
+        bb = bb & (bb - one)
+        mg += MAT_MG[4] + PST_MG[256 + sq]
+        eg += MAT_EG[4] + PST_EG[256 + sq]
+        phase += PHASE_W[4]
+        # positional style: an early-developed queen while two or more own
+        # minors are still on their home squares (midgame only)
+        if sq >= 16:
+            if popcnt((pos.pieces[1] | pos.pieces[2]) & W_MINOR_HOME) >= 2:
+                mg -= 12
+
+    bb = pos.pieces[5]
+    while bb != 0:
+        sq: usize = Cpu.ctz(bb) as usize
+        bb = bb & (bb - one)
+        mg += MAT_MG[5] + PST_MG[320 + sq]
+        eg += MAT_EG[5] + PST_EG[320 + sq]
+        phase += PHASE_W[5]
+
+    bb = bp
+    while bb != 0:
+        sq: usize = Cpu.ctz(bb) as usize
+        bb = bb & (bb - one)
+        mg -= MAT_MG[6] + PST_MG[384 + sq]
+        eg -= MAT_EG[6] + PST_EG[384 + sq]
+        phase += PHASE_W[6]
+        # black pawn: passed and isolated tests
+        if (wp & PASSED_B[sq]) == 0:
+            br: usize = 7 - (sq / 8)
+            mg -= PASSED_MG[br]
+            eg -= PASSED_EG[br]
+            bpPassers = bpPassers | (one << (sq as u64))
+        if (bp & ADJ_FILES[sq]) == 0:
+            mg += 14
+            eg += 16
+
+    bb = pos.pieces[7]
+    while bb != 0:
+        sq: usize = Cpu.ctz(bb) as usize
+        bb = bb & (bb - one)
+        mg -= MAT_MG[7] + PST_MG[448 + sq]
+        eg -= MAT_EG[7] + PST_EG[448 + sq]
+        phase += PHASE_W[7]
+        # black knight outpost (relative ranks 4-6)
+        nkr2: usize = sq / 8
+        if nkr2 >= 2 && nkr2 <= 4:
+            if (bp & WP_ATT[sq]) != 0 && (wp & BP_ATT[sq]) == 0:
+                mg -= 36
+                eg -= 22
+
+    bb = pos.pieces[8]
+    while bb != 0:
+        sq: usize = Cpu.ctz(bb) as usize
+        bb = bb & (bb - one)
+        mg -= MAT_MG[8] + PST_MG[512 + sq]
+        eg -= MAT_EG[8] + PST_EG[512 + sq]
+        phase += PHASE_W[8]
+        # black bishop: long diagonal + bad-bishop penalty
+        if LONGDIAG[sq] != 0 && (bp & LONGDIAG[sq]) == 0:
+            mg -= 16
+            eg -= 8
+        parc2: usize = ((sq % 8) + (sq / 8)) & 1
+        ownSame2: i32 = popcnt(bp & COLOR_MASKS[parc2])
+        mg += ownSame2 * 6
+        eg += ownSame2 * 4
+
+    bb = pos.pieces[9]
+    while bb != 0:
+        sq: usize = Cpu.ctz(bb) as usize
+        bb = bb & (bb - one)
+        mg -= MAT_MG[9] + PST_MG[576 + sq]
+        eg -= MAT_EG[9] + PST_EG[576 + sq]
+        phase += PHASE_W[9]
+        # black rook: open / semi-open file
+        bf: usize = sq % 8
+        if ((wp | bp) & FILE_MASK[bf]) == 0:
+            mg -= 30
+            eg -= 14
+        elif (bp & FILE_MASK[bf]) == 0:
+            mg -= 14
+            eg -= 9
+
+    bb = pos.pieces[10]
+    while bb != 0:
+        sq: usize = Cpu.ctz(bb) as usize
+        bb = bb & (bb - one)
+        mg -= MAT_MG[10] + PST_MG[640 + sq]
+        eg -= MAT_EG[10] + PST_EG[640 + sq]
+        phase += PHASE_W[10]
+        # early-developed black queen (midgame only)
+        if sq <= 47:
+            if popcnt((pos.pieces[7] | pos.pieces[8]) & B_MINOR_HOME) >= 2:
+                mg += 12
+
+    bb = pos.pieces[11]
+    while bb != 0:
+        sq: usize = Cpu.ctz(bb) as usize
+        bb = bb & (bb - one)
+        mg -= MAT_MG[11] + PST_MG[704 + sq]
+        eg -= MAT_EG[11] + PST_EG[704 + sq]
+        phase += PHASE_W[11]
+
     if phase > PHASE_MAX:
         phase = PHASE_MAX
+    # bishop pair
+    if popcnt(pos.pieces[2]) >= 2:
+        mg += 36
+        eg += 50
+    if popcnt(pos.pieces[8]) >= 2:
+        mg -= 36
+        eg -= 50
+    # doubled pawns per file
+    f2: usize = 0
+    while f2 < 8:
+        fm: u64 = FILE_MASK[f2]
+        nw: i32 = popcnt(wp & fm)
+        if nw > 1:
+            mg -= (nw - 1) * 12
+            eg -= (nw - 1) * 20
+        nb: i32 = popcnt(bp & fm)
+        if nb > 1:
+            mg += (nb - 1) * 12
+            eg += (nb - 1) * 20
+        f2 += 1
+    # white rooks: 7th rank and behind passed pawns (own or enemy)
+    rb: u64 = pos.pieces[3]
+    while rb != 0:
+        rsq: usize = Cpu.ctz(rb) as usize
+        rb = rb & (rb - one)
+        rf: usize = rsq % 8
+        if rsq >= 48 && rsq <= 55:
+            if (bp & RANKS[6]) != 0 || (pos.kingSq[1] as usize) >= 56:
+                mg += 18
+                eg += 22
+        wpf: u64 = wpPassers & FILE_MASK[rf]
+        if wpf != 0:
+            psq: usize = Cpu.ctz(wpf) as usize
+            if psq > rsq:
+                mg += 12
+                eg += 30
+        bpf: u64 = bpPassers & FILE_MASK[rf]
+        if bpf != 0:
+            psq2: usize = Cpu.ctz(bpf) as usize
+            if psq2 < rsq:
+                mg += 10
+                eg += 22
+    # black rooks: 2nd rank (their 7th) and behind passed pawns
+    rb2: u64 = pos.pieces[9]
+    while rb2 != 0:
+        rsq2: usize = Cpu.ctz(rb2) as usize
+        rb2 = rb2 & (rb2 - one)
+        rf2: usize = rsq2 % 8
+        if rsq2 >= 8 && rsq2 <= 15:
+            if (wp & RANKS[1]) != 0 || (pos.kingSq[0] as usize) <= 7:
+                mg -= 18
+                eg -= 22
+        wpf2: u64 = wpPassers & FILE_MASK[rf2]
+        if wpf2 != 0:
+            psq3: usize = Cpu.ctz(wpf2) as usize
+            if psq3 > rsq2:
+                mg -= 10
+                eg -= 22
+        bpf2: u64 = bpPassers & FILE_MASK[rf2]
+        if bpf2 != 0:
+            psq4: usize = Cpu.ctz(bpf2) as usize
+            if psq4 < rsq2:
+                mg -= 12
+                eg -= 30
+    # supported (connected) passers: a passer protected by a friendly pawn
+    ps: u64 = wpPassers
+    while ps != 0:
+        ssq: usize = Cpu.ctz(ps) as usize
+        ps = ps & (ps - one)
+        if (wp & BP_ATT[ssq]) != 0:
+            mg += 8
+            eg += 24
+    ps2: u64 = bpPassers
+    while ps2 != 0:
+        ssq2: usize = Cpu.ctz(ps2) as usize
+        ps2 = ps2 & (ps2 - one)
+        if (bp & WP_ATT[ssq2]) != 0:
+            mg -= 8
+            eg -= 24
+    # king pawn shield (midgame only, king on its back two ranks)
+    ks0: usize = pos.kingSq[0] as usize
+    if ks0 < 16:
+        m1: i32 = popcnt(SHIELD1_W[ks0]) - popcnt(wp & SHIELD1_W[ks0])
+        m2: i32 = popcnt(SHIELD2_W[ks0]) - popcnt(wp & SHIELD2_W[ks0])
+        mg -= (m1 * 9) + (m2 * 3)
+    ks1: usize = pos.kingSq[1] as usize
+    if ks1 >= 48:
+        m1b: i32 = popcnt(SHIELD1_B[ks1]) - popcnt(bp & SHIELD1_B[ks1])
+        m2b: i32 = popcnt(SHIELD2_B[ks1]) - popcnt(bp & SHIELD2_B[ks1])
+        mg += (m1b * 9) + (m2b * 3)
     score: i32 = (mg * phase + eg * (PHASE_MAX - phase)) / PHASE_MAX
     if pos.side == 1:
         score = -score

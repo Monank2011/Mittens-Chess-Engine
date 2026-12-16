@@ -2,8 +2,9 @@
 """Generate tables.lan for the Mittens chess engine (LannerLang).
 
 Emits precomputed static tables as Lanner `static` arrays with full literal
-initializers: knight/king/pawn attacks, 8-direction ray tables, zobrist keys,
-piece-square tables (midgame/endgame) and material values.
+initializers: knight/king/pawn attacks, zobrist keys, piece-square tables
+(midgame/endgame), material values, and plain magic-bitboard tables
+(rook/bishop masks, magics, shifts, offsets and flat attack arrays).
 """
 import sys, os
 
@@ -61,18 +62,6 @@ def pawn_att(s, white):
 # direction deltas: 0=N(+8) 1=S(-8) 2=E(+1) 3=W(-1) 4=NE(+9) 5=NW(+7) 6=SE(-7) 7=SW(-9)
 DIRS = [8, -8, 1, -1, 9, 7, -7, -9]
 
-def ray(s, delta):
-    # all squares strictly beyond s in direction delta (excluding s)
-    f, r = s % 8, s // 8
-    df = 1 if delta in (1, 9, -7) else (-1 if delta in (-1, 7, -9) else 0)
-    dr = 1 if delta in (8, 9, 7) else (-1 if delta in (-8, -7, -9) else 0)
-    b = 0
-    nf, nr = f + df, r + dr
-    while 0 <= nf < 8 and 0 <= nr < 8:
-        b |= 1 << sq(nf, nr)
-        nf, nr = nf + df, nr + dr
-    return b
-
 def wrap(name, values, ty, per_line=1000000):
     # Lanner static arrays must be one single line: header + all values
     body = ", ".join(str(v) for v in values)
@@ -90,14 +79,6 @@ parts.append("")
 parts.append(wrap("WP_ATT", [pawn_att(s, True) for s in range(64)], "u64"))
 parts.append("")
 parts.append(wrap("BP_ATT", [pawn_att(s, False) for s in range(64)], "u64"))
-parts.append("")
-
-rays = []
-for d in range(8):
-    for s in range(64):
-        rays.append(ray(s, DIRS[d]))
-parts.append("# RAYS index = dir*64 + sq. dirs: 0=N 1=S 2=E 3=W 4=NE 5=NW 6=SE 7=SW (square exclusive)")
-parts.append(wrap("RAYS", rays, "u64"))
 parts.append("")
 
 # zobrist keys
@@ -254,10 +235,285 @@ parts.append("")
 parts.append(wrap("PST_EG", eg_all, "i32"))
 parts.append("")
 
+# ---- Step 4 additions: search + evaluation tables ----
+import math
+
+# log tables for late move reductions: R = 0.77 + ln(d)*ln(m)/2.36
+parts.append("# LMR log tables, 100*ln(x); LMR_LOGD[d] d=0..32, LMR_LOGM[m] m=0..64")
+parts.append(wrap("LMR_LOGD", [round(100 * math.log(x)) if x >= 1 else 0 for x in range(33)], "i32"))
+parts.append("")
+parts.append(wrap("LMR_LOGM", [round(100 * math.log(x)) if x >= 1 else 0 for x in range(65)], "i32"))
+parts.append("")
+
+FILE_MASKS = [0x0101010101010101 << f for f in range(8)]
+
+def passed_mask(s, white):
+    # all squares strictly ahead of s on files f-1, f, f+1
+    f, r = s % 8, s // 8
+    b = 0
+    for df in (-1, 0, 1):
+        nf = f + df
+        if 0 <= nf < 8:
+            if white:
+                for nr in range(r + 1, 8):
+                    b |= 1 << sq(nf, nr)
+            else:
+                for nr in range(0, r):
+                    b |= 1 << sq(nf, nr)
+    return b
+
+parts.append("# passed-pawn blocker masks: enemy pawns anywhere on these squares stop the pass")
+parts.append(wrap("PASSED_W", [passed_mask(s, True) for s in range(64)], "u64"))
+parts.append("")
+parts.append(wrap("PASSED_B", [passed_mask(s, False) for s in range(64)], "u64"))
+parts.append("")
+
+def adj_files_mask(s):
+    # both neighboring files (own file excluded), full ranks
+    f = s % 8
+    b = 0
+    if f > 0:
+        b |= FILE_MASKS[f - 1]
+    if f < 7:
+        b |= FILE_MASKS[f + 1]
+    return b
+
+parts.append("# adjacent-files mask per square (own file excluded): isolated-pawn test")
+parts.append(wrap("ADJ_FILES", [adj_files_mask(s) for s in range(64)], "u64"))
+parts.append("")
+parts.append(wrap("FILE_MASK", FILE_MASKS, "u64"))
+parts.append("")
+
+# passed pawn bonus by relative rank from the pawn (rank 0 = own back rank)
+parts.append("# passed pawn bonus by relative rank (mg, eg)")
+parts.append("static PASSED_MG: [8]i32 = [0, 3, 6, 10, 17, 28, 42, 0]")
+parts.append("static PASSED_EG: [8]i32 = [0, 5, 10, 17, 28, 45, 70, 0]")
+parts.append("")
+
+def shield_mask(s, dist, white):
+    # squares `dist` ranks in front of the king on files f-1..f+1
+    f, r = s % 8, s // 8
+    nr = r + dist if white else r - dist
+    b = 0
+    if 0 <= nr < 8:
+        for df in (-1, 0, 1):
+            nf = f + df
+            if 0 <= nf < 8:
+                b |= 1 << sq(nf, nr)
+    return b
+
+parts.append("# king pawn-shield masks (white perspective; black mirrors square ^56)")
+parts.append(wrap("SHIELD1_W", [shield_mask(s, 1, True) for s in range(64)], "u64"))
+parts.append("")
+parts.append(wrap("SHIELD2_W", [shield_mask(s, 2, True) for s in range(64)], "u64"))
+parts.append("")
+parts.append(wrap("SHIELD1_B", [shield_mask(s, 1, False) for s in range(64)], "u64"))
+parts.append("")
+parts.append(wrap("SHIELD2_B", [shield_mask(s, 2, False) for s in range(64)], "u64"))
+parts.append("")
+
+# ---- Step 5 additions: GM concept masks ----
+
+def long_diag(s):
+    # the full long diagonal (a1-h8 or a8-h1) through s, or 0 if s is on none
+    f, r = s % 8, s // 8
+    b = 0
+    if f == r:  # a1-h8
+        for i in range(8):
+            b |= 1 << (i * 8 + i)
+    elif f + r == 7:  # a8-h1
+        for i in range(8):
+            b |= 1 << (i * 8 + (7 - i))
+    return b
+
+parts.append("# long diagonal through the square (0 if none): open-diagonal bishop test")
+parts.append(wrap("LONGDIAG", [long_diag(s) for s in range(64)], "u64"))
+parts.append("")
+
+# square-color masks: COLOR_MASKS[(file+rank) & 1] groups all squares of one color
+_color = [0, 0]
+for s in range(64):
+    _color[(s % 8 + s // 8) & 1] |= 1 << s
+parts.append("# square-color masks: COLOR_MASKS[(file+rank)&1] = all squares of that parity")
+parts.append(wrap("COLOR_MASKS", _color, "u64"))
+parts.append("")
+
+parts.append("# rank masks: RANKS[r] = all 8 squares of rank index r (0 = rank 1)")
+parts.append(wrap("RANKS", [0xFF << (8 * r) for r in range(8)], "u64"))
+parts.append("")
+
+# ---- Step 6 additions: magic bitboards (plain magics, no BMI2/PEXT) ----
+
+# cached magics from a previous successful search (all squares). Keeping the
+# full list lets gen_tables.py regenerate instantly; a zero entry triggers a
+# fresh search for that square only.
+MAGIC_CACHE_ROOK = [
+    9259400973461241860, 90072267962322946, 72076285874020352, 1224996690965307648,
+    72066394426180112, 4683744712019148808, 4755811110698107048, 144121789499842628,
+    756745614473052160, 6920343915929403648, 10088203971519840384, 9223935021537042496,
+    1153062276455202944, 198721402411548676, 144256475336802816, 162270376695436544,
+    4644887142088705, 13581442506297344, 2289183511184960, 1153494350433681440,
+    2534374436245508, 2306125583769143298, 9011597335857153, 4611688217470845060,
+    1162632397747929092, 9241395231995199520, 626009153424335872, 281616711159808,
+    9241390835558776960, 299493775414263936, 1407413540618752, 2314850491937587329,
+    2323927778237350016, 72163215894642764, 14411536537227378944, 4611694825299775488,
+    5189273220528209984, 2201179128832, 9250534376410710528, 577024253119965460,
+    45176734852775969, 580964635936669696, 9232383642747015169, 1229483248162209808,
+    2305851805373857920, 580819702251780, 290484959372902401, 9223478416820273153,
+    1729522994952290560, 4648912192201065984, 576601558513353344, 2260596175175808,
+    4945093162701160576, 563018807378432, 10376874092325307392, 1100594029056,
+    2308130064266495425, 70373040201857, 9007268125229089, 216454875566120969,
+    562967268564994, 5201376679322452001, 1135076138356740, 16717362957149536322,
+]
+MAGIC_CACHE_BISHOP = [
+    1275502346668288, 4645471532908576, 289365355623637320, 5635005952821248,
+    9377059641931857920, 721331712991360, 306808910331781120, 914939722080322,
+    144124053316830224, 2305860605850157192, 2325269253735120896, 4415301911040,
+    288250244939120644, 599261393682714752, 1153277755102856712, 10376294092361434178,
+    4629700558805090560, 18771554066497664, 10092849408212369552, 56295077487591424,
+    281578593329664, 6342475676007842304, 651896081562731556, 144396809092498432,
+    13656037632545856, 577591067980349568, 193514180805664, 288793876263632898,
+    85571691457021954, 290765849982157120, 9223513891043543168, 9223935811500900992,
+    76579357082519560, 565286416712080, 1152957857231291392, 11529217247239733376,
+    22520199315984388, 2314850485496250528, 9293100262629888, 1153063491932391552,
+    565286952502274, 289358784625650688, 72207276064114688, 5769111406263828608,
+    19144905104302592, 4612284169934868738, 2310351011186869254, 598701311554182,
+    5188437351109754882, 675685081822528516, 143076300425248, 9008505488410625,
+    14700242075308523776, 72092916956299904, 4612899887989194752, 11533807165248774146,
+    4620728960670572564, 585468091178688770, 721983350998828064, 289357392754315392,
+    1125900041260032, 3386513147576576, 2308663668889494016, 9250429405272031360,
+]
+
+ROOK_DIRS = ((0, 1), (0, -1), (1, 0), (-1, 0))
+BISHOP_DIRS = ((1, 1), (1, -1), (-1, 1), (-1, -1))
+
+def ray_walk(s, occ, df, dr):
+    f, r = s % 8, s // 8
+    b = 0
+    nf, nr = f + df, r + dr
+    while 0 <= nf < 8 and 0 <= nr < 8:
+        i = nr * 8 + nf
+        b |= 1 << i
+        if (occ >> i) & 1:
+            break
+        nf += df
+        nr += dr
+    return b
+
+def slider_attacks(s, occ, rook):
+    dirs = ROOK_DIRS if rook else BISHOP_DIRS
+    b = 0
+    for df, dr in dirs:
+        b |= ray_walk(s, occ, df, dr)
+    return b
+
+def rel_mask(s, rook):
+    # relevant occupancy mask: each ray without its last (edge) square
+    dirs = ROOK_DIRS if rook else BISHOP_DIRS
+    f, r = s % 8, s // 8
+    b = 0
+    for df, dr in dirs:
+        nf, nr = f + df, r + dr
+        while 0 <= nf + df < 8 and 0 <= nr + dr < 8:
+            b |= 1 << (nr * 8 + nf)
+            nf += df
+            nr += dr
+    return b
+
+magic_rng = Rng(0x9E3779B97F4A7C15)
+
+def sparse_rand():
+    return magic_rng.next() & magic_rng.next() & magic_rng.next()
+
+def magic_table(s, rook, magic):
+    # index the per-square subsets by magic; None if a destructive collision
+    mask = rel_mask(s, rook)
+    bits = bin(mask).count("1")
+    vals = [0] * (1 << bits)
+    filled = [False] * (1 << bits)
+    occ = mask
+    while True:
+        i = (((occ * magic) & 0xFFFFFFFFFFFFFFFF) >> (64 - bits))
+        att = slider_attacks(s, occ, rook)
+        if filled[i] and vals[i] != att:
+            return None
+        filled[i] = True
+        vals[i] = att
+        if occ == 0:
+            break
+        occ = (occ - 1) & mask
+    return vals
+
+def find_magic(s, rook):
+    # plain magic search: sparse random candidates until the subset map is
+    # collision-free (constructive collisions allowed)
+    mask = rel_mask(s, rook)
+    bits = bin(mask).count("1")
+    while True:
+        magic = sparse_rand()
+        if bin(((mask * magic) & 0xFFFFFFFFFFFFFFFF) >> 56).count("1") < 6:
+            continue
+        vals = magic_table(s, rook, magic)
+        if vals is not None:
+            return magic, vals
+
+def emit_magics(parts, rook):
+    label = "ROOK" if rook else "BISHOP"
+    cache = MAGIC_CACHE_ROOK if rook else MAGIC_CACHE_BISHOP
+    masks = [rel_mask(s, rook) for s in range(64)]
+    bitsv = [bin(m).count("1") for m in masks]
+    offs = []
+    total = 0
+    for b in bitsv:
+        offs.append(total)
+        total += 1 << b
+    magics = []
+    att_flat = []
+    searched = False
+    for s in range(64):
+        vals = magic_table(s, rook, cache[s]) if cache[s] else None
+        magic = cache[s]
+        if vals is None:
+            magic, vals = find_magic(s, rook)
+            searched = True
+        magics.append(magic)
+        att_flat.extend(vals)
+    assert len(att_flat) == total
+    parts.append(f"# magic bitboards for {label.lower()} attacks: "
+                f"idx = ((occ & MASK[sq]) * MAGIC[sq]) >> SHIFT[sq], "
+                f"attacks = ATT[OFF[sq] + idx]")
+    parts.append(wrap(f"{label}_MASK", masks, "u64"))
+    parts.append("")
+    parts.append(wrap(f"{label}_MAGIC", magics, "u64"))
+    parts.append("")
+    parts.append(wrap(f"{label}_SHIFT", [64 - b for b in bitsv], "u64"))
+    parts.append("")
+    parts.append(wrap(f"{label}_OFF", offs, "u32"))
+    parts.append("")
+    parts.append(wrap(f"{label}_ATT", att_flat, "u64"))
+    parts.append("")
+    return magics, searched
+
+rook_magics, r_srch = emit_magics(parts, True)
+bishop_magics, b_srch = emit_magics(parts, False)
+if r_srch or b_srch:
+    print("# paste these into the MAGIC_CACHE_* lists in gen_tables.py "
+          "for instant regeneration:")
+    print("MAGIC_CACHE_ROOK = [")
+    for i in range(0, 64, 4):
+        print("    " + ", ".join(str(m) for m in rook_magics[i:i+4]) + ",")
+    print("]")
+    print("MAGIC_CACHE_BISHOP = [")
+    for i in range(0, 64, 4):
+        print("    " + ", ".join(str(m) for m in bishop_magics[i:i+4]) + ",")
+    print("]")
+
 content = "\n".join(parts) + "\n"
 
 out_path = sys.argv[1] if len(sys.argv) > 1 else "engine/tables.lan"
-os.makedirs(os.path.dirname(out_path), exist_ok=True)
+_dir = os.path.dirname(out_path)
+if _dir:
+    os.makedirs(_dir, exist_ok=True)
 with open(out_path, "w") as f:
     f.write(content)
 print(f"wrote {out_path}: {len(content)} bytes, {content.count(chr(10))} lines")

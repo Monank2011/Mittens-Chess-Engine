@@ -1,0 +1,18 @@
+# ttables.lan - shared lockless transposition table for LazySMP, now in
+# pure Lanner. Lanner 4.1 zero-initialized statics provide process-wide
+# .bss storage shared by every search thread - no linked C object needed.
+#
+# Lockless XOR scheme (Hyatt): the key word stores hash ^ data. A probe
+# recomputes the XOR and treats a mismatch as a miss, so a torn or stale
+# key/data pair written by a concurrent store can never serve another
+# thread a wrong entry - the race is detected instead of tolerated.
+static mut TTK: [524288]u64
+static mut TTD: [524288]u64
+
+# clear the shared transposition table (ucinewgame / bench positions)
+clearTT() void:
+    i: usize = 0
+    while i < 524288:
+        TTK[i] = 0
+        TTD[i] = 0
+        i += 1

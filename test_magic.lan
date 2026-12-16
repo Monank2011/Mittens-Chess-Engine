@@ -1,0 +1,115 @@
+# test_magic.lan - verify magic-bitboard slider attacks against a reference
+# ray walk, over all 64 squares and several occupancies
+import "board.lan"
+
+# reference: walk one direction from sq on occupancy occ (blocker inclusive)
+# direction d: 0=N 1=S 2=E 3=W 4=NE 5=NW 6=SE 7=SW
+walkDir(sq: usize, occ: u64, d: usize) u64:
+    f: i32 = (sq % 8) as i32
+    r: i32 = (sq / 8) as i32
+    df: i32 = 0
+    dr: i32 = 0
+    if d == 0:
+        dr = 1
+    elif d == 1:
+        dr = -1
+    elif d == 2:
+        df = 1
+    elif d == 3:
+        df = -1
+    elif d == 4:
+        df = 1
+        dr = 1
+    elif d == 5:
+        df = -1
+        dr = 1
+    elif d == 6:
+        df = 1
+        dr = -1
+    else:
+        df = -1
+        dr = -1
+    b: u64 = 0
+    one: u64 = 1
+    nf: i32 = f + df
+    nr: i32 = r + dr
+    while onBoard(nf) && onBoard(nr):
+        i: usize = ((nr * 8) + nf) as usize
+        b = b | (one << (i as u64))
+        if ((occ >> (i as u64)) & one) != 0:
+            break
+        nf += df
+        nr += dr
+    return b
+
+onBoard(x: i32) bool:
+    if x < 0:
+        return false
+    if x > 7:
+        return false
+    return true
+
+refRook(sq: usize, occ: u64) u64:
+    return walkDir(sq, occ, 0) | walkDir(sq, occ, 1) | walkDir(sq, occ, 2) | walkDir(sq, occ, 3)
+
+refBishop(sq: usize, occ: u64) u64:
+    return walkDir(sq, occ, 4) | walkDir(sq, occ, 5) | walkDir(sq, occ, 6) | walkDir(sq, occ, 7)
+
+nextOcc(seedIn: u64) u64:
+    x: u64 = seedIn
+    x = x + 72340172838076673
+    x = (x ^ (x >> 30)) * 4354685564936846703
+    x = (x ^ (x >> 27)) * 9142795216989779003
+    return x ^ (x >> 31)
+
+main() i32:
+    occs: [12]u64 = [0, 288230376151711744, 18446744073709551615, 6172840429334713770, 16971266805663850, 12297829382473034410, 50, 18446540032370649600, 979022929063577, 572179531120382, 17592, 352596832188416]
+    bad: i32 = 0
+    checked: i32 = 0
+    occ: u64 = 12260996726373033471
+    t: usize = 0
+    while t < 24:
+        if t < 12:
+            occ = occs[t]
+        else:
+            occ = nextOcc(occ)
+        sq: usize = 0
+        while sq < 64:
+            ra: u64 = rookAttacks(sq, occ)
+            rref: u64 = refRook(sq, occ)
+            checked += 1
+            if ra != rref:
+                bad += 1
+                if bad < 10:
+                    writeRaw("ROOK  sq=")
+                    writeIntRaw(sq as i64)
+                    writeRaw(" occ=")
+                    writeIntRaw(occ as i64)
+                    writeRaw(" magic=")
+                    writeIntRaw(ra as i64)
+                    writeRaw(" ref=")
+                    writeIntRaw(rref as i64)
+                    writeRaw("\n")
+            ba: u64 = bishopAttacks(sq, occ)
+            bref: u64 = refBishop(sq, occ)
+            checked += 1
+            if ba != bref:
+                bad += 1
+                if bad < 10:
+                    writeRaw("BISH  sq=")
+                    writeIntRaw(sq as i64)
+                    writeRaw(" occ=")
+                    writeIntRaw(occ as i64)
+                    writeRaw(" magic=")
+                    writeIntRaw(ba as i64)
+                    writeRaw(" ref=")
+                    writeIntRaw(bref as i64)
+                    writeRaw("\n")
+            sq += 1
+        t += 1
+    writeRaw("checked=")
+    writeIntRaw(checked as i64)
+    writeRaw(" bad=")
+    writeIntRaw(bad as i64)
+    writeRaw("\n")
+    return bad
